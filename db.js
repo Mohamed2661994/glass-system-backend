@@ -3118,41 +3118,6 @@ async function runPeriodicSyncTick() {
   }
 }
 
-/* ── Continuous Standby Backup Sync (Data Studio ➔ AWS Cloud Standby) ── */
-let backupSyncTimer = null;
-
-function startContinuousStandbyBackup() {
-  const isEnabled = parseBooleanEnv(process.env.STANDBY_BACKUP_ENABLED, true);
-  if (!isEnabled) {
-    console.log("ℹ️  Standby backup sync to AWS Cloud is disabled.");
-    return;
-  }
-
-  const intervalMs = Math.max(30000, Number(process.env.STANDBY_BACKUP_INTERVAL_MS) || 120000);
-  console.log(`🛡️  Standby continuous backup initialized (interval: ${intervalMs / 1000}s)`);
-
-  backupSyncTimer = setInterval(() => {
-    try {
-      const { safeRunBackupSync } = require("./sync_studio_to_cloud_backup");
-      safeRunBackupSync().catch((err) => {
-        console.warn("⚠️ Standby backup sync error:", err.message);
-      });
-    } catch (err) {
-      console.warn("⚠️ Standby backup sync loader error:", err.message);
-    }
-  }, intervalMs);
-
-  // Initial sync 15s after startup
-  setTimeout(() => {
-    try {
-      const { safeRunBackupSync } = require("./sync_studio_to_cloud_backup");
-      safeRunBackupSync().catch((err) => {
-        console.warn("⚠️ Standby initial backup sync error:", err.message);
-      });
-    } catch (err) {}
-  }, 15000);
-}
-
 function startPeriodicSync() {
   // Bi-directional sync disabled: unified on Data Studio HA Cluster
 }
@@ -3196,10 +3161,6 @@ async function closeDbPoolGracefully() {
     clearInterval(publicWebhookDeliveryInterval);
     publicWebhookDeliveryInterval = null;
   }
-  if (backupSyncTimer) {
-    clearInterval(backupSyncTimer);
-    backupSyncTimer = null;
-  }
   if (!primaryPool.ending && !primaryPool.ended) {
     await primaryPool.end();
   }
@@ -3208,9 +3169,6 @@ async function closeDbPoolGracefully() {
 // Start background services
 startIdleTransactionReaper();
 startPublicWebhookDelivery();
-if (process.env.STANDBY_BACKUP_ENABLED === "true" && process.env.IS_STANDBY_WORKER === "true") {
-  startContinuousStandbyBackup();
-}
 
 /* ── Exports ── */
 const pool = primaryPool;
@@ -3230,7 +3188,6 @@ pool.queuePublicWebhookTestEvent = queuePublicWebhookTestEvent;
 pool.replayPublicWebhookDelivery = replayPublicWebhookDelivery;
 pool.arePublicWebhookTestRoutesEnabled = arePublicWebhookTestRoutesEnabled;
 pool.publicWebhookConfig = PUBLIC_WEBHOOK_CONFIG;
-pool.startContinuousStandbyBackup = startContinuousStandbyBackup;
 
 module.exports = pool;
 module.exports.localPool = primaryPool;
@@ -3249,4 +3206,3 @@ module.exports.replayPublicWebhookDelivery = replayPublicWebhookDelivery;
 module.exports.arePublicWebhookTestRoutesEnabled =
   arePublicWebhookTestRoutesEnabled;
 module.exports.publicWebhookConfig = PUBLIC_WEBHOOK_CONFIG;
-module.exports.startContinuousStandbyBackup = startContinuousStandbyBackup;

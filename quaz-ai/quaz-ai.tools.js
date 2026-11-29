@@ -249,30 +249,77 @@ async function getSalesAndProfits({ date, startDate, endDate, branchId, userCont
     const summary = invRes.rows[0] || {};
     const actualSales = Number(summary.gross_sales || 0);
 
-    // Cost of goods sold (COGS / رأس المال) identical to analytical report formula
+    // Cost of goods sold (COGS) & sales split excluding clearance items from normal profit metrics
     let cogsQuery = `
-      SELECT 
-        COALESCE(SUM(
-          CASE WHEN COALESCE(ii.is_return, false)
-            THEN -(COALESCE(ii.quantity, 0) * COALESCE(ii.cost_price, p.retail_purchase_price, p.purchase_price, 0))
-          ELSE COALESCE(ii.quantity, 0) * COALESCE(ii.cost_price, p.retail_purchase_price, p.purchase_price, 0) END
-        ), 0) as total_cost_items
-      FROM invoice_items ii
-      JOIN invoices inv ON inv.id = ii.invoice_id
-      JOIN products p ON p.id = ii.product_id
-      WHERE inv.movement_type = 'sale'
-        AND inv.is_void IS NOT TRUE
-        AND inv.invoice_date BETWEEN $1 AND $2
+      WITH scoped_invoices AS (
+        SELECT
+          i.id AS invoice_id,
+          i.invoice_type,
+          COALESCE(i.total, 0) AS invoice_total,
+          COALESCE(i.apply_items_discount, true) AS apply_items_discount
+        FROM invoices i
+        WHERE i.movement_type = 'sale'
+          AND i.is_void IS NOT TRUE
+          AND i.invoice_date BETWEEN $1 AND $2
+          ${branchFilter ? 'AND i.branch_id = $3' : ''}
+      ),
+      scoped_items AS (
+        SELECT
+          si.invoice_type,
+          si.invoice_total,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
+          COALESCE(ii.is_return, false) AS is_return,
+          COALESCE(ii.quantity, 0) AS quantity,
+          COALESCE(ii.cost_price, CASE WHEN si.invoice_type = 'retail' THEN COALESCE(p.retail_purchase_price, p.purchase_price, 0) ELSE COALESCE(p.purchase_price, 0) END, 0) AS unit_cost,
+          CASE
+            WHEN COALESCE(si.apply_items_discount, true) = false THEN
+              CASE WHEN COALESCE(ii.is_return, false) THEN -(COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0))
+              ELSE (COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0)) END
+            ELSE
+              CASE WHEN COALESCE(ii.is_return, false)
+                THEN -COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0)))
+              ELSE COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0))) END
+          END AS signed_item_total,
+          SUM(
+            CASE
+              WHEN COALESCE(si.apply_items_discount, true) = false THEN
+                CASE WHEN COALESCE(ii.is_return, false) THEN -(COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0))
+                ELSE (COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0)) END
+              ELSE
+                CASE WHEN COALESCE(ii.is_return, false)
+                  THEN -COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0)))
+                ELSE COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0))) END
+            END
+          ) OVER (PARTITION BY ii.invoice_id) AS invoice_items_total
+        FROM scoped_invoices si
+        JOIN invoice_items ii ON ii.invoice_id = si.invoice_id
+        JOIN products p ON p.id = ii.product_id
+      ),
+      distributed AS (
+        SELECT
+          is_clearance,
+          is_return,
+          quantity,
+          unit_cost,
+          CASE
+            WHEN invoice_items_total = 0 THEN signed_item_total
+            ELSE signed_item_total - ((invoice_items_total - invoice_total) * (signed_item_total / invoice_items_total))
+          END AS distributed_sales
+        FROM scoped_items
+      )
+      SELECT
+        COALESCE(SUM(CASE WHEN is_clearance IS NOT TRUE THEN distributed_sales ELSE 0 END), 0) AS normal_sales_total,
+        COALESCE(SUM(CASE WHEN is_clearance IS NOT TRUE THEN (CASE WHEN is_return THEN -(quantity * unit_cost) ELSE quantity * unit_cost END) ELSE 0 END), 0) AS total_cost_items,
+        COALESCE(SUM(CASE WHEN is_clearance = true THEN distributed_sales ELSE 0 END), 0) AS clearance_sales_total
+      FROM distributed
     `;
-    const cogsParams = [start, end];
-    if (branchFilter) {
-      cogsQuery += ` AND inv.branch_id = $3`;
-      cogsParams.push(branchFilter);
-    }
+    const cogsParams = branchFilter ? [start, end, branchFilter] : [start, end];
     const cogsRes = await pool.query(cogsQuery, cogsParams);
+    const normalSales = Number(cogsRes.rows[0]?.normal_sales_total || 0);
+    const clearanceSalesTotal = Number(cogsRes.rows[0]?.clearance_sales_total || 0);
     const itemCost = Number(cogsRes.rows[0]?.total_cost_items || 0);
-    const grossProfit = actualSales - itemCost;
-    const profitMargin = actualSales > 0 ? ((grossProfit / actualSales) * 100).toFixed(2) + '%' : '0%';
+    const grossProfit = normalSales - itemCost;
+    const profitMargin = normalSales > 0 ? ((grossProfit / normalSales) * 100).toFixed(2) + '%' : '0%';
 
     // Operating expenses from cash_out (entry_type = 'expense')
     let expQuery = `
@@ -325,6 +372,8 @@ async function getSalesAndProfits({ date, startDate, endDate, branchId, userCont
     };
 
     if (isAdmin) {
+      result.clearanceSalesTotal = formatMoney(clearanceSalesTotal);
+      result.normalOperatingSales = formatMoney(normalSales);
       result.costOfGoodsSold = formatMoney(itemCost);
       result.grossProfit = formatMoney(grossProfit);
       result.estimatedNetProfit = formatMoney(grossProfit); // backward compatibility

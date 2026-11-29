@@ -11,6 +11,17 @@ async function ensureInvoiceItemsCostPriceColumn() {
   return;
 }
 
+function normalizeClearanceMode(raw) {
+  const mode = String(raw || "exclude").trim().toLowerCase();
+  return mode === "include" || mode === "only" ? mode : "exclude";
+}
+
+function getClearanceConditionSql(alias, mode) {
+  if (mode === "only") return `COALESCE(${alias}.is_clearance, false) = true`;
+  if (mode === "exclude") return `COALESCE(${alias}.is_clearance, false) IS NOT TRUE`;
+  return "1=1";
+}
+
 let supplierAdjustmentsTableReadyPromise = null;
 async function ensureSupplierAdjustmentsTable() {
   if (!supplierAdjustmentsTableReadyPromise) {
@@ -1042,8 +1053,10 @@ exports.getProductSalesProfit = async (req, res) => {
   try {
     await ensureInvoiceItemsCostPriceColumn();
 
-    const { product_ids, branch_id, invoice_type, date_from, date_to } =
+    const { product_ids, branch_id, invoice_type, date_from, date_to, clearance_mode } =
       req.query;
+    const clearanceMode = normalizeClearanceMode(clearance_mode);
+    const clearanceFilterSql = getClearanceConditionSql("spr", clearanceMode);
 
     const parsedProductIds = String(product_ids || "")
       .split(",")
@@ -1106,6 +1119,7 @@ exports.getProductSalesProfit = async (req, res) => {
           p.id AS product_id,
           p.name AS product_name,
           COALESCE(NULLIF(TRIM(p.manufacturer), ''), 'بدون مصنع') AS manufacturer_name,
+          COALESCE(p.is_clearance, false) AS is_clearance,
           fp.first_purchase_date AS product_created_at
         FROM products p
         LEFT JOIN first_purchase fp ON fp.product_id = p.id
@@ -1132,6 +1146,7 @@ exports.getProductSalesProfit = async (req, res) => {
         SELECT
           ii.invoice_id,
           ii.product_id,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
           inv.branch_id,
           inv.invoice_type,
           inv.invoice_date,
@@ -1218,9 +1233,11 @@ exports.getProductSalesProfit = async (req, res) => {
           sp.product_id,
           sp.product_name,
           sp.manufacturer_name,
+          sp.is_clearance AS product_is_clearance,
           sp.product_created_at,
           iis.invoice_id,
           iis.invoice_date,
+          COALESCE(iis.is_clearance, false) AS is_clearance,
           iis.signed_quantity,
           CASE
             WHEN iis.invoice_items_total = 0 THEN iis.signed_item_total
@@ -1244,13 +1261,15 @@ exports.getProductSalesProfit = async (req, res) => {
         SELECT
           spr.product_id,
           COUNT(DISTINCT spr.invoice_id) FILTER (
-            WHERE spr.invoice_id IS NOT NULL
+            WHERE spr.invoice_id IS NOT NULL AND ${clearanceFilterSql}
           ) AS invoices_count,
-          MIN(spr.invoice_date) AS first_sale_date,
-          MAX(spr.invoice_date) AS last_sale_date,
-          COALESCE(SUM(spr.signed_quantity), 0) AS sold_quantity,
-          COALESCE(SUM(spr.sales_total_after_discount), 0) AS sales_total_after_discount,
-          COALESCE(SUM(spr.total_cost), 0) AS total_cost
+          MIN(spr.invoice_date) FILTER (WHERE ${clearanceFilterSql}) AS first_sale_date,
+          MAX(spr.invoice_date) FILTER (WHERE ${clearanceFilterSql}) AS last_sale_date,
+          COALESCE(SUM(spr.signed_quantity) FILTER (WHERE ${clearanceFilterSql}), 0) AS sold_quantity,
+          COALESCE(SUM(spr.sales_total_after_discount) FILTER (WHERE ${clearanceFilterSql}), 0) AS sales_total_after_discount,
+          COALESCE(SUM(spr.total_cost) FILTER (WHERE ${clearanceFilterSql}), 0) AS total_cost,
+          COALESCE(SUM(spr.signed_quantity) FILTER (WHERE spr.is_clearance = true), 0) AS clearance_sold_quantity,
+          COALESCE(SUM(spr.sales_total_after_discount) FILTER (WHERE spr.is_clearance = true), 0) AS clearance_sales_total
         FROM selected_profit_rows spr
         GROUP BY spr.product_id
       )
@@ -1258,13 +1277,16 @@ exports.getProductSalesProfit = async (req, res) => {
         sp.product_id,
         sp.product_name,
         sp.manufacturer_name,
+        sp.is_clearance,
         sp.product_created_at,
         COALESCE(ap.invoices_count, 0) AS invoices_count,
         ap.first_sale_date,
         ap.last_sale_date,
         COALESCE(ap.sold_quantity, 0) AS sold_quantity,
         COALESCE(ap.sales_total_after_discount, 0) AS sales_total_after_discount,
-        COALESCE(ap.total_cost, 0) AS total_cost
+        COALESCE(ap.total_cost, 0) AS total_cost,
+        COALESCE(ap.clearance_sold_quantity, 0) AS clearance_sold_quantity,
+        COALESCE(ap.clearance_sales_total, 0) AS clearance_sales_total
       FROM selected_products sp
       LEFT JOIN aggregated_profit ap ON ap.product_id = sp.product_id
       ORDER BY sp.product_name ASC
@@ -1281,6 +1303,7 @@ exports.getProductSalesProfit = async (req, res) => {
         product_id: Number(row.product_id),
         product_name: row.product_name,
         manufacturer_name: row.manufacturer_name,
+        is_clearance: Boolean(row.is_clearance),
         product_created_at: row.product_created_at,
         invoices_count: Number(row.invoices_count || 0),
         first_sale_date: row.first_sale_date,
@@ -1289,6 +1312,8 @@ exports.getProductSalesProfit = async (req, res) => {
         sales_total_after_discount: Math.round(salesTotal * 100) / 100,
         total_cost: Math.round(totalCost * 100) / 100,
         net_profit: Math.round(netProfit * 100) / 100,
+        clearance_sold_quantity: Number(row.clearance_sold_quantity || 0),
+        clearance_sales_total: Math.round(Number(row.clearance_sales_total || 0) * 100) / 100,
       };
     });
 
@@ -2490,7 +2515,17 @@ exports.getInvoiceSalesProfit = async (req, res) => {
       date_from,
       date_to,
       invoice_id,
+      clearance_mode,
     } = req.query;
+
+    const clearanceMode = normalizeClearanceMode(clearance_mode);
+    const clearanceFilterSql = getClearanceConditionSql("iis", clearanceMode);
+    const havingClause =
+      clearanceMode === "exclude"
+        ? `HAVING COUNT(*) FILTER (WHERE COALESCE(iis.is_clearance, false) IS NOT TRUE) > 0`
+        : clearanceMode === "only"
+          ? `HAVING COUNT(*) FILTER (WHERE COALESCE(iis.is_clearance, false) = true) > 0`
+          : "";
 
     const conditions = ["i.movement_type = 'sale'", "i.is_void IS NOT TRUE"];
     const values = [];
@@ -2534,17 +2569,47 @@ exports.getInvoiceSalesProfit = async (req, res) => {
 
     const result = await pool.query(
       `
-      SELECT
-        i.id AS invoice_id,
-        i.branch_id,
-        i.invoice_type,
-        COALESCE(i.invoice_date::date, i.created_at::date) AS invoice_date,
-        COALESCE(NULLIF(TRIM(i.customer_name), ''), 'عميل نقدي') AS customer_name,
-
-        (COALESCE(i.total, 0) + COALESCE(i.previous_balance, 0)) AS final_total_with_previous,
-        COALESCE(i.previous_balance, 0) AS previous_balance,
-
-        SUM(
+      WITH invoice_scope AS (
+        SELECT
+          i.id AS invoice_id,
+          i.branch_id,
+          i.invoice_type,
+          COALESCE(i.invoice_date::date, i.created_at::date) AS invoice_date,
+          COALESCE(NULLIF(TRIM(i.customer_name), ''), 'عميل نقدي') AS customer_name,
+          COALESCE(i.total, 0) AS invoice_total,
+          COALESCE(i.apply_items_discount, true) AS apply_items_discount
+        FROM invoices i
+        ${whereClause}
+      ),
+      invoice_items_scoped AS (
+        SELECT
+          inv.invoice_id,
+          inv.branch_id,
+          inv.invoice_type,
+          inv.invoice_date,
+          inv.customer_name,
+          inv.invoice_total,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
+          CASE
+            WHEN COALESCE(inv.apply_items_discount, true) = false THEN
+              CASE WHEN COALESCE(ii.is_return, false) THEN -(COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0))
+              ELSE (COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0)) END
+            ELSE
+              CASE WHEN COALESCE(ii.is_return, false)
+                THEN -COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0)))
+              ELSE COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0))) END
+          END AS signed_item_total,
+          SUM(
+            CASE
+              WHEN COALESCE(inv.apply_items_discount, true) = false THEN
+                CASE WHEN COALESCE(ii.is_return, false) THEN -(COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0))
+                ELSE (COALESCE(ii.quantity, 0) * COALESCE(ii.price, 0)) END
+              ELSE
+                CASE WHEN COALESCE(ii.is_return, false)
+                  THEN -COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0)))
+                ELSE COALESCE(ii.total, COALESCE(ii.quantity, 0) * (COALESCE(ii.price, 0) - COALESCE(ii.discount, 0))) END
+            END
+          ) OVER (PARTITION BY inv.invoice_id) AS invoice_items_total,
           CASE
             WHEN COALESCE(ii.is_return, false)
               THEN -(
@@ -2552,7 +2617,7 @@ exports.getInvoiceSalesProfit = async (req, res) => {
                 * COALESCE(
                     ii.cost_price,
                     CASE
-                      WHEN i.invoice_type = 'retail'
+                      WHEN inv.invoice_type = 'retail'
                         THEN COALESCE(p.retail_purchase_price, p.purchase_price, 0)
                       ELSE COALESCE(p.purchase_price, 0)
                     END
@@ -2562,30 +2627,47 @@ exports.getInvoiceSalesProfit = async (req, res) => {
               * COALESCE(
                   ii.cost_price,
                   CASE
-                    WHEN i.invoice_type = 'retail'
+                    WHEN inv.invoice_type = 'retail'
                       THEN COALESCE(p.retail_purchase_price, p.purchase_price, 0)
                     ELSE COALESCE(p.purchase_price, 0)
                   END
                 )
-          END
-        ) AS total_cost
-
-      FROM invoices i
-      JOIN invoice_items ii ON ii.invoice_id = i.id
-      JOIN products p ON p.id = ii.product_id
-      ${whereClause}
-      GROUP BY i.id, i.branch_id, i.invoice_type, COALESCE(i.invoice_date::date, i.created_at::date), i.customer_name, i.total, i.previous_balance
-      ORDER BY i.id DESC
+          END AS signed_cost
+        FROM invoice_scope inv
+        JOIN invoice_items ii ON ii.invoice_id = inv.invoice_id
+        JOIN products p ON p.id = ii.product_id
+      ),
+      invoice_items_distributed AS (
+        SELECT
+          iis.*,
+          CASE
+            WHEN iis.invoice_items_total = 0 THEN iis.signed_item_total
+            ELSE iis.signed_item_total - ((iis.invoice_items_total - iis.invoice_total) * (iis.signed_item_total / iis.invoice_items_total))
+          END AS distributed_sales
+        FROM invoice_items_scoped iis
+      )
+      SELECT
+        iis.invoice_id,
+        iis.branch_id,
+        iis.invoice_type,
+        iis.invoice_date,
+        iis.customer_name,
+        COALESCE(SUM(iis.distributed_sales) FILTER (WHERE ${clearanceFilterSql}), 0) AS items_total_after_discount,
+        COALESCE(SUM(iis.signed_cost) FILTER (WHERE ${clearanceFilterSql}), 0) AS total_cost,
+        COALESCE(SUM(iis.distributed_sales) FILTER (WHERE iis.is_clearance = true), 0) AS clearance_sales_total,
+        COUNT(*) FILTER (WHERE iis.is_clearance = true)::int AS clearance_items_count
+      FROM invoice_items_distributed iis
+      GROUP BY iis.invoice_id, iis.branch_id, iis.invoice_type, iis.invoice_date, iis.customer_name
+      ${havingClause}
+      ORDER BY iis.invoice_id DESC
       `,
       values,
     );
 
     const rows = result.rows.map((row) => {
-      const finalTotalWithPrevious = Number(row.final_total_with_previous || 0);
-      const previousBalance = Number(row.previous_balance || 0);
-      const itemsTotal =
-        Math.round((finalTotalWithPrevious - previousBalance) * 100) / 100;
-      const totalCost = Number(row.total_cost || 0);
+      const itemsTotal = Math.round(Number(row.items_total_after_discount || 0) * 100) / 100;
+      const totalCost = Math.round(Number(row.total_cost || 0) * 100) / 100;
+      const netProfit = Math.round((itemsTotal - totalCost) * 100) / 100;
 
       return {
         invoice_id: Number(row.invoice_id),
@@ -2595,7 +2677,9 @@ exports.getInvoiceSalesProfit = async (req, res) => {
         customer_name: row.customer_name,
         items_total_after_discount: itemsTotal,
         total_cost: totalCost,
-        net_profit: itemsTotal - totalCost,
+        net_profit: netProfit,
+        clearance_sales_total: Math.round(Number(row.clearance_sales_total || 0) * 100) / 100,
+        clearance_items_count: Number(row.clearance_items_count || 0),
       };
     });
 
@@ -2620,6 +2704,7 @@ async function getTimelineAnalytics({
   timeline_interval,
   isApplyDistribution,
   includeDebts,
+  clearanceMode = "exclude",
 }) {
   const effectiveChartDateFrom =
     chart_date_from !== undefined && chart_date_from !== null && chart_date_from !== ""
@@ -2718,6 +2803,7 @@ async function getTimelineAnalytics({
       SELECT
         ii.invoice_id,
         ii.product_id,
+        COALESCE(ii.is_clearance, false) AS is_clearance,
         ii.quantity, ii.price, ii.discount, ii.total, ii.is_return, ii.cost_price,
         inv.branch_id, inv.invoice_type, inv.invoice_date, inv.invoice_total, inv.apply_items_discount,
         p.purchase_price, p.retail_purchase_price,
@@ -2766,6 +2852,7 @@ async function getTimelineAnalytics({
       ) AS cost_of_goods
     FROM invoice_items_scoped iis
     JOIN selected_products sp ON sp.product_id = iis.product_id
+    WHERE ${getClearanceConditionSql("iis", clearanceMode)}
     GROUP BY period
     ORDER BY period ASC
   `;
@@ -2967,11 +3054,14 @@ exports.getManufacturerAnalytics = async (req, res) => {
       sort_order,
       stock_filter = "all",
       include_debts,
+      clearance_mode,
     } = req.query;
 
     const normalizedManufacturer = String(manufacturer || "").trim().toLowerCase();
     const isApplyDistribution = apply_distribution === 'true';
     const isIncludeDebts = include_debts === 'true' || include_debts === true;
+    const clearanceMode = normalizeClearanceMode(clearance_mode);
+    const clearanceFilterSql = getClearanceConditionSql("iis", clearanceMode);
 
     // إذا كان المطلوب هو تحديث الرسم البياني الزمني فقط (فائق السرعة ~25ms ومستقل 100%)
     if (only_timeline === 'true') {
@@ -2986,6 +3076,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
         timeline_interval,
         isApplyDistribution,
         includeDebts: isIncludeDebts,
+        clearanceMode,
       });
       return res.json({ timeline: filledTimeline });
     }
@@ -3004,7 +3095,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
         p.wholesale_package,
         p.retail_package,
         p.created_at,
-        p.is_active
+        p.is_active,
+        COALESCE(p.is_clearance, false) AS is_clearance
       FROM products p
       WHERE (p.is_active IS NOT FALSE OR EXISTS (SELECT 1 FROM stock s WHERE s.product_id = p.id AND s.quantity != 0))
     `;
@@ -3031,6 +3123,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
           total_cost_of_goods_sold: 0,
           total_net_profit: 0,
           profit_margin_percent: 0,
+          total_clearance_sold_qty: 0,
+          total_clearance_sales_amount: 0,
           current_stock_qty: 0,
           current_stock_valuation_cost: 0,
           sell_through_percent: 0,
@@ -3143,6 +3237,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
         SELECT
           ii.invoice_id,
           ii.product_id,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
           ii.quantity, ii.price, ii.discount, ii.total, ii.is_return, ii.cost_price,
           inv.branch_id, inv.invoice_type, inv.invoice_date, inv.invoice_total, inv.apply_items_discount,
           p.purchase_price, p.retail_purchase_price,
@@ -3173,22 +3268,22 @@ exports.getManufacturerAnalytics = async (req, res) => {
       )
       SELECT
         iis.product_id,
-        COUNT(DISTINCT iis.invoice_id) AS invoices_count,
-        MIN(iis.invoice_date) AS first_sale_date,
-        MAX(iis.invoice_date) AS last_sale_date,
-        SUM(
+        COUNT(DISTINCT iis.invoice_id) FILTER (WHERE ${clearanceFilterSql}) AS invoices_count,
+        MIN(iis.invoice_date) FILTER (WHERE ${clearanceFilterSql}) AS first_sale_date,
+        MAX(iis.invoice_date) FILTER (WHERE ${clearanceFilterSql}) AS last_sale_date,
+        COALESCE(SUM(
           CASE WHEN COALESCE(iis.is_return, false) THEN -COALESCE(iis.quantity, 0)
           ELSE COALESCE(iis.quantity, 0) END
-        ) AS signed_sold_quantity,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS signed_sold_quantity,
+        COALESCE(SUM(
           CASE WHEN iis.branch_id = 1 THEN (CASE WHEN COALESCE(iis.is_return, false) THEN -COALESCE(iis.quantity, 0) ELSE COALESCE(iis.quantity, 0) END)
           ELSE 0 END
-        ) AS retail_sold_quantity,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS retail_sold_quantity,
+        COALESCE(SUM(
           CASE WHEN iis.branch_id = 2 THEN (CASE WHEN COALESCE(iis.is_return, false) THEN -COALESCE(iis.quantity, 0) ELSE COALESCE(iis.quantity, 0) END)
           ELSE 0 END
-        ) AS wholesale_sold_quantity,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS wholesale_sold_quantity,
+        COALESCE(SUM(
           CASE 
             WHEN ${isApplyDistribution ? 'true' : 'false'} THEN
               CASE
@@ -3198,24 +3293,39 @@ exports.getManufacturerAnalytics = async (req, res) => {
             ELSE
               iis.signed_item_total
           END
-        ) AS signed_sales_total,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS signed_sales_total,
+        COALESCE(SUM(
           CASE WHEN COALESCE(iis.is_return, false)
             THEN -(COALESCE(iis.quantity, 0) * COALESCE(iis.price, 0))
           ELSE (COALESCE(iis.quantity, 0) * COALESCE(iis.price, 0)) END
-        ) AS signed_gross_sales,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS signed_gross_sales,
+        COALESCE(SUM(
           CASE
             WHEN COALESCE(iis.apply_items_discount, true) = false THEN 0
             WHEN COALESCE(iis.is_return, false)
               THEN -(COALESCE(iis.quantity, 0) * COALESCE(iis.discount, 0))
             ELSE (COALESCE(iis.quantity, 0) * COALESCE(iis.discount, 0)) END
-        ) AS signed_item_discounts,
-        SUM(
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS signed_item_discounts,
+        COALESCE(SUM(
           CASE WHEN COALESCE(iis.is_return, false)
             THEN -(COALESCE(iis.quantity, 0) * COALESCE(iis.cost_price, CASE WHEN iis.invoice_type = 'retail' THEN COALESCE(iis.retail_purchase_price, iis.purchase_price, 0) ELSE COALESCE(iis.purchase_price, 0) END))
           ELSE COALESCE(iis.quantity, 0) * COALESCE(iis.cost_price, CASE WHEN iis.invoice_type = 'retail' THEN COALESCE(iis.retail_purchase_price, iis.purchase_price, 0) ELSE COALESCE(iis.purchase_price, 0) END) END
-        ) AS total_cost
+        ) FILTER (WHERE ${clearanceFilterSql}), 0) AS total_cost,
+        COALESCE(SUM(
+          CASE WHEN COALESCE(iis.is_return, false) THEN -COALESCE(iis.quantity, 0)
+          ELSE COALESCE(iis.quantity, 0) END
+        ) FILTER (WHERE iis.is_clearance = true), 0) AS clearance_sold_quantity,
+        COALESCE(SUM(
+          CASE 
+            WHEN ${isApplyDistribution ? 'true' : 'false'} THEN
+              CASE
+                WHEN iis.invoice_items_total = 0 THEN iis.signed_item_total
+                ELSE iis.signed_item_total - ((iis.invoice_items_total - iis.invoice_total) * (iis.signed_item_total / iis.invoice_items_total))
+              END
+            ELSE
+              iis.signed_item_total
+          END
+        ) FILTER (WHERE iis.is_clearance = true), 0) AS clearance_sales_total
       FROM invoice_items_scoped iis
       JOIN selected_products sp ON sp.product_id = iis.product_id
       GROUP BY iis.product_id
@@ -3236,6 +3346,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
         gross_sales: Number(row.signed_gross_sales || 0),
         item_discounts: Number(row.signed_item_discounts || 0),
         total_cost: Number(row.total_cost || 0),
+        clearance_sold_quantity: Number(row.clearance_sold_quantity || 0),
+        clearance_sales_total: Number(row.clearance_sales_total || 0),
       };
     }
 
@@ -3252,6 +3364,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
       timeline_interval,
       isApplyDistribution,
       includeDebts: isIncludeDebts,
+      clearanceMode,
     });
 
     // 4. Fetch total purchases/inbound per product
@@ -3351,6 +3464,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
     let totalSalesAmount = 0;
     let totalCostOfGoodsSold = 0;
     let totalNetProfit = 0;
+    let totalClearanceSoldQty = 0;
+    let totalClearanceSalesAmount = 0;
     let currentStockQty = 0;
     let currentStockValuationCost = 0;
     let activeStockValuationCost = 0;
@@ -3376,6 +3491,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
         gross_sales: 0,
         item_discounts: 0,
         total_cost: 0,
+        clearance_sold_quantity: 0,
+        clearance_sales_total: 0,
       };
       const purchasedData = purchaseMap[p.id] || { total: 0, retail: 0, wholesale: 0 };
       const purchasedQty = purchasedData.total;
@@ -3439,6 +3556,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
       totalSalesAmount += sales.sales_total;
       totalCostOfGoodsSold += sales.total_cost;
       totalNetProfit += netProfit;
+      totalClearanceSoldQty += Number(sales.clearance_sold_quantity || 0);
+      totalClearanceSalesAmount += Number(sales.clearance_sales_total || 0);
       currentStockQty += stockQty;
       currentStockValuationCost += stockValuationCost;
       if (p.is_active !== false) {
@@ -3491,12 +3610,15 @@ exports.getManufacturerAnalytics = async (req, res) => {
         sell_through_percent: Math.round(sellThroughPercent * 100) / 100,
         is_low_stock: stockQty <= 5,
         is_active: p.is_active !== false,
+        is_clearance: Boolean(p.is_clearance),
+        clearance_sold_quantity: Number(sales.clearance_sold_quantity || 0),
+        clearance_sales_total: Math.round(Number(sales.clearance_sales_total || 0) * 100) / 100,
       };
     });
 
     // Filter out products with zero activity across all tracked metrics
     allProductRows = allProductRows.filter(
-      (row) => row.total_acquired_qty !== 0 || row.sold_quantity !== 0 || row.current_stock_qty !== 0
+      (row) => row.total_acquired_qty !== 0 || row.sold_quantity !== 0 || row.current_stock_qty !== 0 || row.clearance_sold_quantity !== 0
     );
 
     // Apply search filter if search term provided
@@ -3638,6 +3760,8 @@ exports.getManufacturerAnalytics = async (req, res) => {
         total_cost_of_goods_sold: Math.round(totalCostOfGoodsSold * 100) / 100,
         total_net_profit: Math.round(totalNetProfit * 100) / 100,
         profit_margin_percent: Math.round(overallProfitMargin * 100) / 100,
+        total_clearance_sold_qty: totalClearanceSoldQty,
+        total_clearance_sales_amount: Math.round(totalClearanceSalesAmount * 100) / 100,
         current_stock_qty: currentStockQty,
         current_stock_valuation_cost: Math.round(currentStockValuationCost * 100) / 100,
         active_stock_value: Math.round(activeStockValuationCost * 100) / 100,

@@ -1856,6 +1856,24 @@ pool
     console.error("❌ invoice_items.cost_price column error:", e.message),
   );
 
+// 🏷️ عزل مبيعات التصفية والرواكد عن إحصائيات الأرباح العادية
+(async () => {
+  try {
+    await pool.query(
+      `ALTER TABLE products ADD COLUMN IF NOT EXISTS is_clearance BOOLEAN NOT NULL DEFAULT false`,
+    );
+    await pool.query(
+      `ALTER TABLE products ADD COLUMN IF NOT EXISTS clearance_started_at TIMESTAMPTZ`,
+    );
+    await pool.query(
+      `ALTER TABLE invoice_items ADD COLUMN IF NOT EXISTS is_clearance BOOLEAN NOT NULL DEFAULT false`,
+    );
+    console.log("✅ products & invoice_items clearance columns ready");
+  } catch (e) {
+    console.error("❌ clearance columns error:", e.message);
+  }
+})();
+
 // 📦 migrations لـ variant_id (متسلسلة عشان الـ constraint يشتغل بعد الأعمدة)
 (async () => {
   try {
@@ -2568,6 +2586,7 @@ async function findCatalogItemByBarcode(code, client = pool) {
         COALESCE(p.wholesale_price, 0) AS wholesale_price,
         COALESCE(p.retail_price, 0) AS retail_price,
         COALESCE(p.discount_amount, 0) AS discount_amount,
+        COALESCE(p.is_clearance, false) AS is_clearance,
         COALESCE(NULLIF(TRIM(p.wholesale_package), ''), '') AS wholesale_package,
         COALESCE(NULLIF(TRIM(p.retail_package), ''), '') AS retail_package
       FROM products p
@@ -2586,6 +2605,7 @@ async function findCatalogItemByBarcode(code, client = pool) {
         COALESCE(pv.wholesale_price, p.wholesale_price, 0) AS wholesale_price,
         COALESCE(pv.retail_price, p.retail_price, 0) AS retail_price,
         COALESCE(pv.discount_amount, p.discount_amount, 0) AS discount_amount,
+        COALESCE(p.is_clearance, false) AS is_clearance,
         COALESCE(NULLIF(TRIM(pv.wholesale_package), ''), COALESCE(NULLIF(TRIM(p.wholesale_package), ''), '')) AS wholesale_package,
         COALESCE(NULLIF(TRIM(pv.retail_package), ''), COALESCE(NULLIF(TRIM(p.retail_package), ''), '')) AS retail_package
       FROM product_variants pv
@@ -2659,6 +2679,7 @@ async function buildOnlineInvoiceItems(items, invoiceType, client = pool) {
         quantity: 0,
         discount,
         itemIsReturn: false,
+        isClearance: Boolean(catalogItem.is_clearance),
       });
     }
 
@@ -2830,6 +2851,7 @@ async function normalizeInvoiceItemsForStorage(
   items,
   invoiceType,
   client = pool,
+  existingClearanceKeys = null,
 ) {
   const normalizedItems = [];
   const variantMetaCache = new Map();
@@ -2850,7 +2872,7 @@ async function normalizeInvoiceItemsForStorage(
     if (productIds.length > 0) {
       const [productsRes, variantsRes] = await Promise.all([
         client.query(
-          `SELECT id, wholesale_package, retail_package, purchase_price, retail_purchase_price, retail_master_product_id 
+          `SELECT id, wholesale_package, retail_package, purchase_price, retail_purchase_price, retail_master_product_id, COALESCE(is_clearance, false) AS is_clearance 
            FROM products WHERE id = ANY($1)`,
           [productIds],
         ),
@@ -2930,7 +2952,20 @@ async function normalizeInvoiceItemsForStorage(
 
     let costPrice = 0;
     const vid = Number(variantId || 0);
-    const pRow = productCostCache.get(pid);
+    let pRow = productCostCache.get(pid);
+    if (!pRow && pid > 0) {
+      try {
+        const masterRes = await client.query(
+          `SELECT id, purchase_price, retail_purchase_price, retail_master_product_id, COALESCE(is_clearance, false) AS is_clearance
+           FROM products WHERE id = $1 LIMIT 1`,
+          [pid],
+        );
+        if (masterRes.rows.length > 0) {
+          pRow = masterRes.rows[0];
+          productCostCache.set(pid, pRow);
+        }
+      } catch {}
+    }
     const vRow = variantCostCache.get(`${pid}:${vid}`);
 
     if (pRow) {
@@ -2963,6 +2998,13 @@ async function normalizeInvoiceItemsForStorage(
       );
     }
 
+    const itemIsReturn = Boolean(item.is_return);
+    const clearanceKey = `${pid}:${vid}:${itemIsReturn}`;
+    const isClearance = Boolean(
+      pRow?.is_clearance ||
+        existingClearanceKeys?.has(clearanceKey),
+    );
+
     normalizedItems.push({
       ...item,
       package: item.package || "",
@@ -2970,13 +3012,65 @@ async function normalizeInvoiceItemsForStorage(
       price,
       discount,
       variant_id: variantId,
-      itemIsReturn: Boolean(item.is_return),
+      itemIsReturn,
       itemTotal: price * quantity - discount * quantity,
       costPrice,
+      isClearance,
     });
   }
 
   return normalizedItems;
+}
+
+async function loadExistingInvoiceClearanceKeys(client, invoiceId) {
+  const res = await client.query(
+    `SELECT product_id, COALESCE(variant_id, 0) AS variant_id, COALESCE(is_return, false) AS is_return
+     FROM invoice_items
+     WHERE invoice_id = $1 AND COALESCE(is_clearance, false) = true`,
+    [invoiceId],
+  );
+  const keys = new Set();
+  for (const row of res.rows) {
+    keys.add(
+      `${Number(row.product_id || 0)}:${Number(row.variant_id || 0)}:${Boolean(row.is_return)}`,
+    );
+  }
+  return keys;
+}
+
+async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
+  if (!normalizedItems || normalizedItems.length === 0) return;
+
+  const itemValues = [];
+  const itemParams = [];
+  let paramIdx = 1;
+
+  for (const item of normalizedItems) {
+    itemValues.push(
+      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
+    );
+    itemParams.push(
+      invoiceId,
+      item.product_id,
+      item.product_name,
+      item.package || "",
+      item.price,
+      item.quantity,
+      item.discount,
+      item.itemTotal,
+      item.variant_id || 0,
+      Boolean(item.itemIsReturn),
+      item.costPrice,
+      Boolean(item.isClearance),
+    );
+  }
+
+  await client.query(
+    `INSERT INTO invoice_items
+      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance)
+     VALUES ${itemValues.join(",")}`,
+    itemParams,
+  );
 }
 
 function buildInvoiceItemStructureSnapshot(item) {
@@ -3264,7 +3358,7 @@ function invalidateProductsCache() {
 async function fetchAdminCostMapFromDb() {
   const [productsRes, variantsRes] = await Promise.all([
     pool.query(
-      `SELECT id, purchase_price, retail_purchase_price, retail_master_product_id
+      `SELECT id, purchase_price, retail_purchase_price, retail_master_product_id, COALESCE(is_clearance, false) AS is_clearance
        FROM products`,
     ),
     pool.query(
@@ -3279,6 +3373,7 @@ async function fetchAdminCostMapFromDb() {
       p: Number(row.purchase_price || 0),
       rp: Number(row.retail_purchase_price || 0),
       m: Number(row.retail_master_product_id || 0),
+      c: Boolean(row.is_clearance),
     };
   }
 
@@ -3350,6 +3445,7 @@ async function fetchProductsFromDb(invoiceType, warehouseId, movementType) {
         p.wholesale_price,
         p.retail_price,
         p.discount_amount,
+        COALESCE(p.is_clearance, false) AS is_clearance,
         COALESCE(fs.total_qty, 0) AS available_quantity,
         vs.variant_stock
       FROM products p
@@ -3418,6 +3514,7 @@ async function fetchProductsFromDb(invoiceType, warehouseId, movementType) {
           ELSE p.retail_purchase_price
         END AS price,
         p.discount_amount,
+        COALESCE(p.is_clearance, false) AS is_clearance,
         COALESCE(fs.total_qty, 0) AS available_quantity,
         vs.variant_stock
       FROM products p
@@ -5114,39 +5211,7 @@ app.post(
         client,
       );
 
-      if (normalizedItems.length > 0) {
-        const itemValues = [];
-        const itemParams = [];
-        let paramIdx = 1;
-
-        for (const item of normalizedItems) {
-          itemValues.push(
-            `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
-          );
-          itemParams.push(
-            invoiceId,
-            item.product_id,
-            item.product_name,
-            item.package || "",
-            item.price,
-            item.quantity,
-            item.discount,
-            item.itemTotal,
-            item.variant_id || 0,
-            false,
-            item.costPrice,
-          );
-        }
-
-        await client.query(
-          `
-          INSERT INTO invoice_items
-            (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price)
-          VALUES ${itemValues.join(",")}
-          `,
-          itemParams,
-        );
-      }
+      await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
 
       for (const item of normalizedItems) {
         await decrementStockOrThrow(client, {
@@ -5471,40 +5536,7 @@ VALUES
 
     /* ================== الأصناف + المخزن ================== */
     // 🚀 Batch INSERT for invoice_items
-    if (normalizedItems.length > 0) {
-      const itemValues = [];
-      const itemParams = [];
-      let paramIdx = 1;
-
-      for (const item of normalizedItems) {
-        const packageText = item.package || "";
-        const variantId = item.variant_id || 0;
-
-        itemValues.push(
-          `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
-        );
-        itemParams.push(
-          invoiceId,
-          item.product_id,
-          item.product_name,
-          packageText,
-          item.price,
-          item.quantity,
-          item.discount,
-          item.itemTotal,
-          variantId,
-          item.itemIsReturn,
-          item.costPrice,
-        );
-      }
-
-      await client.query(
-        `INSERT INTO invoice_items
-          (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price)
-         VALUES ${itemValues.join(",")}`,
-        itemParams,
-      );
-    }
+    await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
 
     // 🚀 High-Performance Atomic Batch Stock Changes & Movements
     const stockOps = [];
@@ -5959,39 +5991,7 @@ app.post("/invoices/retail", async (req, res) => {
 
     /* ================== الأصناف + المخزن ================== */
     // 🚀 Batch INSERT for invoice_items
-    if (normalizedItems.length > 0) {
-      const itemValues = [];
-      const itemParams = [];
-      let paramIdx = 1;
-
-      for (const item of normalizedItems) {
-        const variantId = item.variant_id || 0;
-
-        itemValues.push(
-          `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
-        );
-        itemParams.push(
-          invoiceId,
-          item.product_id,
-          item.product_name,
-          item.package || "",
-          item.price,
-          item.quantity,
-          item.discount,
-          item.itemTotal,
-          variantId,
-          item.itemIsReturn,
-          item.costPrice,
-        );
-      }
-
-      await client.query(
-        `INSERT INTO invoice_items
-          (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price)
-         VALUES ${itemValues.join(",")}`,
-        itemParams,
-      );
-    }
+    await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
 
     // 🚀 High-Performance Atomic Batch Stock Changes & Movements
     const stockOps = [];
@@ -6254,10 +6254,15 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       invoice_revision,
     );
 
+    const existingClearanceKeys = await loadExistingInvoiceClearanceKeys(
+      client,
+      invoiceId,
+    );
     const normalizedItems = await normalizeInvoiceItemsForStorage(
       items,
       "retail",
       client,
+      existingClearanceKeys,
     );
     const itemsChanged = await invoiceItemsHaveStructuralChanges(
       invoiceId,
@@ -6321,10 +6326,6 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
          4️⃣ إضافة الأصناف الجديدة (Batch)
       ================================= */
       if (normalizedItems.length > 0) {
-        const itemValues = [];
-        const itemParams = [];
-        let paramIdx = 1;
-
         const smValues = [];
         const smParams = [];
         let smIdx = 1;
@@ -6332,23 +6333,6 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
         for (const item of normalizedItems) {
           const variantId = item.variant_id || 0;
           const itemIsReturn = item.itemIsReturn;
-
-          itemValues.push(
-            `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
-          );
-          itemParams.push(
-            invoiceId,
-            item.product_id,
-            item.product_name,
-            item.package || "",
-            item.price,
-            item.quantity,
-            item.discount,
-            item.itemTotal,
-            variantId,
-            itemIsReturn,
-            item.costPrice,
-          );
 
           smValues.push(
             `($${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++})`,
@@ -6363,12 +6347,7 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
           );
         }
 
-        await client.query(
-          `INSERT INTO invoice_items
-            (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price)
-           VALUES ${itemValues.join(",")}`,
-          itemParams,
-        );
+        await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
 
         await client.query(
           `INSERT INTO stock_movements
@@ -6974,6 +6953,7 @@ app.get("/invoices/:id/edit", async (req, res) => {
           ii.total,
           COALESCE(ii.variant_id, 0) AS variant_id,
           ii.is_return,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
           p.manufacturer,
           CASE WHEN (SELECT is_admin FROM viewer) THEN ii.cost_price ELSE NULL END AS cost_price
         FROM invoice_items ii
@@ -6997,6 +6977,7 @@ app.get("/invoices/:id/edit", async (req, res) => {
               'total', il.total,
               'variant_id', il.variant_id,
               'is_return', il.is_return,
+              'is_clearance', il.is_clearance,
               'manufacturer', il.manufacturer,
               'cost_price', il.cost_price
             )
@@ -7124,6 +7105,7 @@ app.get("/invoices/:id", async (req, res) => {
           ii.discount,
           ii.total,
           COALESCE(ii.variant_id, 0) AS variant_id,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
           p.manufacturer
         FROM invoice_items ii
         LEFT JOIN products p ON p.id = ii.product_id
@@ -7148,6 +7130,7 @@ app.get("/invoices/:id", async (req, res) => {
               'discount', il.discount,
               'total', il.total,
               'variant_id', il.variant_id,
+              'is_clearance', il.is_clearance,
               'manufacturer', il.manufacturer
             )
             ORDER BY il._line_id
@@ -7411,10 +7394,15 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
       invoice_revision,
     );
 
+    const existingClearanceKeys = await loadExistingInvoiceClearanceKeys(
+      client,
+      invoiceId,
+    );
     const normalizedItems = await normalizeInvoiceItemsForStorage(
       items,
       invoice_type,
       client,
+      existingClearanceKeys,
     );
     const itemsChanged = await invoiceItemsHaveStructuralChanges(
       invoiceId,
@@ -7473,10 +7461,6 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
          4️⃣ إضافة الأصناف الجديدة (Batch)
       ================================= */
       if (normalizedItems.length > 0) {
-        const itemValues = [];
-        const itemParams = [];
-        let paramIdx = 1;
-
         const smValues = [];
         const smParams = [];
         let smIdx = 1;
@@ -7484,23 +7468,6 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
         for (const item of normalizedItems) {
           const variantId = item.variant_id || 0;
           const itemIsReturn = item.itemIsReturn;
-
-          itemValues.push(
-            `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
-          );
-          itemParams.push(
-            invoiceId,
-            item.product_id,
-            item.product_name,
-            item.package || "",
-            item.price,
-            item.quantity,
-            item.discount,
-            item.itemTotal,
-            variantId,
-            itemIsReturn,
-            item.costPrice,
-          );
 
           smValues.push(
             `($${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++},$${smIdx++})`,
@@ -7515,12 +7482,7 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
           );
         }
 
-        await client.query(
-          `INSERT INTO invoice_items
-            (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price)
-           VALUES ${itemValues.join(",")}`,
-          itemParams,
-        );
+        await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
 
         await client.query(
           `INSERT INTO stock_movements
@@ -8897,6 +8859,7 @@ async function fetchDashboardStats(invoice_type) {
          SELECT
            ii.invoice_id,
            ii.quantity, ii.price, ii.discount, ii.total, ii.is_return, ii.cost_price,
+           COALESCE(ii.is_clearance, false) AS is_clearance,
            inv.branch_id, inv.invoice_type, inv.invoice_date, inv.invoice_total, inv.apply_items_discount,
            p.purchase_price, p.retail_purchase_price,
            CASE
@@ -8925,15 +8888,24 @@ async function fetchDashboardStats(invoice_type) {
        )
        SELECT
          COALESCE(SUM(
-           CASE
+           CASE WHEN COALESCE(iis.is_clearance, false) = true THEN 0
+           ELSE CASE
              WHEN iis.invoice_items_total = 0 THEN iis.signed_item_total
              ELSE iis.signed_item_total - ((iis.invoice_items_total - iis.invoice_total) * (iis.signed_item_total / iis.invoice_items_total))
-           END
+           END END
          ), 0) AS sales_total,
          COALESCE(SUM(
-           CASE WHEN COALESCE(iis.is_return, false) THEN 0
+           CASE WHEN COALESCE(iis.is_clearance, false) = true OR COALESCE(iis.is_return, false) THEN 0
            ELSE COALESCE(iis.quantity, 0) * COALESCE(iis.cost_price, CASE WHEN iis.invoice_type = 'retail' THEN COALESCE(iis.retail_purchase_price, iis.purchase_price, 0) ELSE COALESCE(iis.purchase_price, 0) END) END
-         ), 0) AS total_cost
+         ), 0) AS total_cost,
+         COALESCE(SUM(
+           CASE WHEN COALESCE(iis.is_clearance, false) = true THEN
+             CASE
+               WHEN iis.invoice_items_total = 0 THEN iis.signed_item_total
+               ELSE iis.signed_item_total - ((iis.invoice_items_total - iis.invoice_total) * (iis.signed_item_total / iis.invoice_items_total))
+             END
+           ELSE 0 END
+         ), 0) AS clearance_sales_total
        FROM invoice_items_scoped iis`,
       [invoice_type],
     ),
@@ -8951,6 +8923,7 @@ async function fetchDashboardStats(invoice_type) {
 
   const todaySalesTotal = Number(todayProfitSummary.rows[0]?.sales_total || 0) + Number(interBranchProfitSummary.rows[0]?.total_sales || 0);
   const todayTotalCost = Number(todayProfitSummary.rows[0]?.total_cost || 0) + Number(interBranchProfitSummary.rows[0]?.total_cost || 0);
+  const todayClearanceSales = Math.round(Number(todayProfitSummary.rows[0]?.clearance_sales_total || 0) * 100) / 100;
   const todayNetProfit = todaySalesTotal - todayTotalCost;
   const todayProfitPercentage =
     todaySalesTotal > 0 ? (todayNetProfit / todaySalesTotal) * 100 : 0;
@@ -8962,6 +8935,7 @@ async function fetchDashboardStats(invoice_type) {
     low_stock_count: Number(lowStockCount.rows[0]?.count || 0),
     negative_stock_count: Number(negativeStockCount.rows[0]?.count || 0),
     today_profit_percentage: todayProfitPercentage,
+    today_clearance_sales: todayClearanceSales,
   };
 
   setDashboardCache(cacheKey, statsResult);
@@ -9412,6 +9386,8 @@ app.get("/admin/products", async (req, res) => {
         p.description,
         p.is_active,
         p.has_wholesale,
+        COALESCE(p.is_clearance, false) AS is_clearance,
+        p.clearance_started_at,
         p.retail_master_product_id,
         mp.name AS retail_master_name,
         mp.barcode AS retail_master_barcode,
@@ -9984,6 +9960,7 @@ app.post("/admin/products", async (req, res) => {
       discount_amount = 0,
       description = "",
       has_wholesale = true,
+      is_clearance = false,
     } = req.body;
     const nameNormalized = normalizeNumbers(name);
     const wholesalePackageNormalized = normalizeNumbers(
@@ -10042,9 +10019,11 @@ app.post("/admin/products", async (req, res) => {
   retail_price,
   discount_amount,
   description,
-  has_wholesale
+  has_wholesale,
+  is_clearance,
+  clearance_started_at
 )
-VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
 RETURNING *
 
       `,
@@ -10063,6 +10042,8 @@ RETURNING *
         finalDiscountAmount,
         description || "",
         has_wholesale,
+        Boolean(is_clearance),
+        is_clearance ? new Date() : null,
       ],
     );
 
@@ -10111,6 +10092,7 @@ app.put("/admin/products/:id", async (req, res) => {
       discount_amount = 0,
       description = "",
       has_wholesale = true,
+      is_clearance,
     } = req.body;
     const nameNormalized = normalizeNumbers(name);
     const wholesalePackageNormalized = normalizeNumbers(
@@ -10169,8 +10151,14 @@ SET
   retail_price = $11,
   discount_amount = $12,
   description = $13,
-  has_wholesale = $14
-WHERE id = $15
+  has_wholesale = $14,
+  is_clearance = COALESCE($15::boolean, is_clearance),
+  clearance_started_at = CASE
+    WHEN $15::boolean IS NULL THEN clearance_started_at
+    WHEN $15::boolean = true THEN COALESCE(clearance_started_at, NOW())
+    ELSE NULL
+  END
+WHERE id = $16
 RETURNING *
       `,
       [
@@ -10188,6 +10176,7 @@ RETURNING *
         finalDiscountAmount,
         description || "",
         has_wholesale,
+        typeof is_clearance === "boolean" ? is_clearance : null,
         id,
       ],
     );
@@ -10195,6 +10184,9 @@ RETURNING *
     if (result.rows.length === 0) {
       return res.status(404).json({ error: "الصنف غير موجود" });
     }
+
+    invalidateProductsCache();
+    invalidateDashboardStatsCache();
 
     res.json(result.rows[0]);
   } catch (err) {
@@ -10231,6 +10223,129 @@ app.put("/admin/products/:id/toggle", async (req, res) => {
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: "Server error" });
+  }
+});
+
+// 🏷️ تفعيل / إيقاف وضع التصفية والرواكد (Admin only) مع خيار التطبيق على فواتير سابقة
+app.put("/admin/products/:id/clearance", async (req, res) => {
+  const currentUser = await requireAdminUser(req, res);
+  if (!currentUser) return;
+
+  const productId = Number(req.params.id);
+  if (!Number.isInteger(productId) || productId <= 0) {
+    return res.status(400).json({ error: "رقم الصنف غير صحيح" });
+  }
+
+  const { is_clearance, apply_scope = "future_only" } = req.body || {};
+  if (typeof is_clearance !== "boolean") {
+    return res.status(400).json({ error: "قيمة is_clearance غير صحيحة" });
+  }
+
+  const allowedScopes = new Set(["future_only", "today", "below_cost_past"]);
+  const scope = allowedScopes.has(String(apply_scope))
+    ? String(apply_scope)
+    : "future_only";
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+
+    const updProduct = await client.query(
+      `
+      UPDATE products
+      SET
+        is_clearance = $1::boolean,
+        clearance_started_at = CASE
+          WHEN $1::boolean = true THEN COALESCE(clearance_started_at, NOW())
+          ELSE NULL
+        END
+      WHERE id = $2
+      RETURNING id, name, is_clearance, clearance_started_at
+      `,
+      [is_clearance, productId],
+    );
+
+    if (updProduct.rows.length === 0) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "الصنف غير موجود" });
+    }
+
+    let updatedInvoiceItemsCount = 0;
+    if (is_clearance && scope === "today") {
+      const updItems = await client.query(
+        `
+        UPDATE invoice_items ii
+        SET is_clearance = true
+        FROM invoices i, products p
+        WHERE ii.invoice_id = i.id
+          AND ii.product_id = p.id
+          AND (p.id = $1 OR p.retail_master_product_id = $1)
+          AND i.movement_type = 'sale'
+          AND i.is_void IS NOT TRUE
+          AND COALESCE(i.invoice_date::date, i.created_at::date) = CURRENT_DATE
+          AND COALESCE(ii.is_clearance, false) = false
+        `,
+        [productId],
+      );
+      updatedInvoiceItemsCount = updItems.rowCount || 0;
+    } else if (is_clearance && scope === "below_cost_past") {
+      const updItems = await client.query(
+        `
+        UPDATE invoice_items ii
+        SET is_clearance = true
+        FROM invoices i, products p
+        WHERE ii.invoice_id = i.id
+          AND ii.product_id = p.id
+          AND (p.id = $1 OR p.retail_master_product_id = $1)
+          AND i.movement_type = 'sale'
+          AND i.is_void IS NOT TRUE
+          AND COALESCE(ii.is_clearance, false) = false
+          AND (
+            CASE
+              WHEN COALESCE(i.apply_items_discount, true) = false THEN COALESCE(ii.price, 0)
+              ELSE COALESCE(ii.price, 0) - COALESCE(ii.discount, 0)
+            END
+          ) < COALESCE(
+            ii.cost_price,
+            CASE
+              WHEN i.invoice_type = 'retail' THEN COALESCE(p.retail_purchase_price, p.purchase_price, 0)
+              ELSE COALESCE(p.purchase_price, 0)
+            END
+          )
+        `,
+        [productId],
+      );
+      updatedInvoiceItemsCount = updItems.rowCount || 0;
+    }
+
+    await client.query("COMMIT");
+
+    invalidateProductsCache();
+    invalidateDashboardStatsCache();
+    invalidateProductStockCache();
+
+    const io = req.app.get("io");
+    if (io) {
+      ["branch_1", "branch_2"].forEach((room) => {
+        io.to(room).emit("data_changed", { type: "data:products", invalidateProducts: true });
+        io.to(room).emit("data_changed", { type: "data:dashboard" });
+        if (updatedInvoiceItemsCount > 0) {
+          io.to(room).emit("data_changed", { type: "data:invoices" });
+        }
+      });
+    }
+
+    return res.json({
+      product: updProduct.rows[0],
+      updated_invoice_items_count: updatedInvoiceItemsCount,
+      apply_scope: scope,
+    });
+  } catch (err) {
+    await client.query("ROLLBACK");
+    console.error("CLEARANCE TOGGLE ERROR:", err);
+    return res.status(500).json({ error: "Server error" });
+  } finally {
+    client.release();
   }
 });
 
@@ -17588,9 +17703,6 @@ runStartupMigrations().finally(() => {
     setTimeout(() => ownerController.warmOwnerCache(broadcastRealtime), 5000);
     stockWatchdogService.initStartupAudit(io);
     setTimeout(() => ensureStockTransferIndexes(1), 4000);
-    if (typeof pool.startContinuousStandbyBackup === "function") {
-      pool.startContinuousStandbyBackup();
-    }
     // 🔔 Warehouse Rents 3-day pre-due & annual increase reminder scheduler
     setTimeout(() => {
       warehouseRentsController
