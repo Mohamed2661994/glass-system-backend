@@ -6407,6 +6407,7 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       `
     UPDATE invoices
 SET
+  updated_at = NOW(),
   customer_id = $20,
   customer_name = $1,
   customer_phone = $2,
@@ -7559,6 +7560,7 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
       `
  UPDATE invoices
 SET
+  updated_at = NOW(),
   customer_id = $21,
   customer_name = $1,
   customer_phone = $2,
