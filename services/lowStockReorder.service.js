@@ -13,7 +13,8 @@ const REORDER_BASE_CTE = `
   WITH ws_stock AS MATERIALIZED (
     SELECT
       COALESCE(p2.retail_master_product_id, p2.id) AS product_id,
-      SUM(s2.quantity) AS ws_qty
+      SUM(s2.quantity) AS ws_qty,
+      (ARRAY_AGG(s2.variant_id ORDER BY s2.quantity DESC, s2.variant_id ASC) FILTER (WHERE s2.quantity > 0))[1] AS active_ws_variant_id
     FROM stock s2
     JOIN products p2 ON p2.id = s2.product_id
     JOIN warehouses w2 ON w2.id = s2.warehouse_id
@@ -24,7 +25,7 @@ const REORDER_BASE_CTE = `
     SELECT
       COALESCE(p3.retail_master_product_id, p3.id) AS product_id,
       SUM(s3.quantity) AS retail_qty,
-      MIN(s3.variant_id) AS sample_variant_id
+      (ARRAY_AGG(s3.variant_id ORDER BY s3.quantity DESC, s3.variant_id ASC) FILTER (WHERE s3.quantity > 0))[1] AS sample_variant_id
     FROM stock s3
     JOIN products p3 ON p3.id = s3.product_id
     JOIN warehouses w3 ON w3.id = s3.warehouse_id
@@ -66,36 +67,43 @@ const REORDER_BASE_CTE = `
       p.manufacturer AS manufacturer_name,
       'مخزن المعرض'::text AS warehouse_name,
       COALESCE(rfs.retail_qty, 0) AS current_stock,
-      COALESCE(rfs.sample_variant_id, 0) AS variant_id,
-      p.wholesale_package,
-      p.retail_package,
+      COALESCE(
+        CASE
+          WHEN COALESCE(ws.active_ws_variant_id, 0) > 0 THEN ws.active_ws_variant_id
+          WHEN COALESCE(rfs.retail_qty, 0) > 0 AND COALESCE(rfs.sample_variant_id, 0) > 0 THEN rfs.sample_variant_id
+          ELSE 0
+        END,
+        0
+      ) AS variant_id,
+      COALESCE(pv.wholesale_package, p.wholesale_package) AS wholesale_package,
+      COALESCE(pv.retail_package, p.retail_package) AS retail_package,
       COALESCE(ws.ws_qty, 0) AS wholesale_stock,
       (cna.product_id IS NOT NULL) AS is_new_arrival,
       CASE
-        WHEN p.wholesale_package ~ 'كرتونة\\s*[0-9]+\\s*طقم' THEN
-          (SUBSTRING(p.wholesale_package FROM 'كرتونة\\s*([0-9]+)\\s*طقم'))::integer
+        WHEN COALESCE(pv.wholesale_package, p.wholesale_package) ~ 'كرتونة\\s*[0-9]+\\s*طقم' THEN
+          (SUBSTRING(COALESCE(pv.wholesale_package, p.wholesale_package) FROM 'كرتونة\\s*([0-9]+)\\s*طقم'))::integer
         WHEN (
           (CASE
-            WHEN p.wholesale_package ~ '[0-9]+(?:\\.[0-9]+)?\\s*دستة' THEN (SUBSTRING(p.wholesale_package FROM '([0-9]+(?:\\.[0-9]+)?)\\s*دستة'))::numeric * 12
-            WHEN p.wholesale_package ~ '[0-9]+\\s*قطعة' THEN (SUBSTRING(p.wholesale_package FROM '([0-9]+)\\s*قطعة'))::integer
+            WHEN COALESCE(pv.wholesale_package, p.wholesale_package) ~ '[0-9]+(?:\\.[0-9]+)?\\s*دستة' THEN (SUBSTRING(COALESCE(pv.wholesale_package, p.wholesale_package) FROM '([0-9]+(?:\\.[0-9]+)?)\\s*دستة'))::numeric * 12
+            WHEN COALESCE(pv.wholesale_package, p.wholesale_package) ~ '[0-9]+\\s*قطعة' THEN (SUBSTRING(COALESCE(pv.wholesale_package, p.wholesale_package) FROM '([0-9]+)\\s*قطعة'))::integer
             ELSE 0
           END) > 0
           AND COALESCE(
-            NULLIF((SUBSTRING(p.retail_package FROM '([0-9]+)\\s*(?:علبة|شيالة|طقم|كيس|قطعة)')), '')::integer,
-            NULLIF((SUBSTRING(p.retail_package FROM '(?:علبة|شيالة|طقم|كيس)\\s*([0-9]+)')), '')::integer,
+            NULLIF((SUBSTRING(COALESCE(pv.retail_package, p.retail_package) FROM '([0-9]+)\\s*(?:علبة|شيالة|طقم|كيس|قطعة)')), '')::integer,
+            NULLIF((SUBSTRING(COALESCE(pv.retail_package, p.retail_package) FROM '(?:علبة|شيالة|طقم|كيس)\\s*([0-9]+)')), '')::integer,
             1
           ) > 0
         ) THEN
           GREATEST(1, ROUND(
             (CASE
-              WHEN p.wholesale_package ~ '[0-9]+(?:\\.[0-9]+)?\\s*دستة' THEN (SUBSTRING(p.wholesale_package FROM '([0-9]+(?:\\.[0-9]+)?)\\s*دستة'))::numeric * 12
-              WHEN p.wholesale_package ~ '[0-9]+\\s*قطعة' THEN (SUBSTRING(p.wholesale_package FROM '([0-9]+)\\s*قطعة'))::integer
+              WHEN COALESCE(pv.wholesale_package, p.wholesale_package) ~ '[0-9]+(?:\\.[0-9]+)?\\s*دستة' THEN (SUBSTRING(COALESCE(pv.wholesale_package, p.wholesale_package) FROM '([0-9]+(?:\\.[0-9]+)?)\\s*دستة'))::numeric * 12
+              WHEN COALESCE(pv.wholesale_package, p.wholesale_package) ~ '[0-9]+\\s*قطعة' THEN (SUBSTRING(COALESCE(pv.wholesale_package, p.wholesale_package) FROM '([0-9]+)\\s*قطعة'))::integer
               ELSE 0
             END)::numeric
             /
             COALESCE(
-              NULLIF((SUBSTRING(p.retail_package FROM '([0-9]+)\\s*(?:علبة|شيالة|طقم|كيس|قطعة)')), '')::integer,
-              NULLIF((SUBSTRING(p.retail_package FROM '(?:علبة|شيالة|طقم|كيس)\\s*([0-9]+)')), '')::integer,
+              NULLIF((SUBSTRING(COALESCE(pv.retail_package, p.retail_package) FROM '([0-9]+)\\s*(?:علبة|شيالة|طقم|كيس|قطعة)')), '')::integer,
+              NULLIF((SUBSTRING(COALESCE(pv.retail_package, p.retail_package) FROM '(?:علبة|شيالة|طقم|كيس)\\s*([0-9]+)')), '')::integer,
               1
             )::numeric
           )::integer)
@@ -105,13 +113,20 @@ const REORDER_BASE_CTE = `
     LEFT JOIN ws_stock ws ON ws.product_id = p.id
     LEFT JOIN retail_family_stock rfs ON rfs.product_id = p.id
     LEFT JOIN confirmed_new_arrivals cna ON cna.product_id = p.id
+    LEFT JOIN product_variants pv ON pv.id = (
+      CASE
+        WHEN COALESCE(ws.active_ws_variant_id, 0) > 0 THEN ws.active_ws_variant_id
+        WHEN COALESCE(rfs.retail_qty, 0) > 0 AND COALESCE(rfs.sample_variant_id, 0) > 0 THEN rfs.sample_variant_id
+        ELSE 0
+      END
+    )
     WHERE p.is_active = true
       AND p.retail_master_product_id IS NULL
       AND COALESCE(rfs.retail_qty, 0) >= 0
       AND (COALESCE(rfs.retail_qty, 0) > 0 OR COALESCE(ws.ws_qty, 0) > 0)
       AND (
         cna.product_id IS NOT NULL
-        OR (p.wholesale_package IS NOT NULL AND p.wholesale_package != '')
+        OR (COALESCE(pv.wholesale_package, p.wholesale_package) IS NOT NULL AND COALESCE(pv.wholesale_package, p.wholesale_package) != '')
       )
   ),
   computed_items AS MATERIALIZED (
