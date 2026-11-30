@@ -13625,6 +13625,8 @@ app.post("/stock/wholesale-to-retail/preview", async (req, res) => {
           product_name: product.name,
           manufacturer: product.manufacturer,
           package_name: packageName,
+          wholesale_package: wholesalePkg,
+          retail_package: retailPkg,
           from_quantity: row.quantity,
           to_quantity: result.retail_quantity,
           status: "ok",
