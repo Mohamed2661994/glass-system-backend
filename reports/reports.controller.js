@@ -315,6 +315,8 @@ exports.getProductMovement = async (req, res) => {
           sm.note,
           sm.invoice_id,
           sm.variant_id,
+          sm.created_by,
+          sm.created_by_name,
           w.name AS warehouse_name,
           p.name AS product_name,
           p.manufacturer AS manufacturer_name,
@@ -354,6 +356,7 @@ exports.getProductMovement = async (req, res) => {
         fm.note,
         fm.invoice_id,
         fm.variant_id,
+        COALESCE(fm.created_by_name, i.created_by_name, 'النظام') AS created_by_name,
 
         -- اسم العميل أو المورد من الفاتورة
         i.customer_name AS party_name,

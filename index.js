@@ -30,6 +30,7 @@ const launchPuppeteer = async () => {
 };
 const webPush = require("web-push");
 const stockWatchdogService = require("./services/stockWatchdog.service");
+const surveillanceService = require("./services/auditSurveillance.service");
 const quazlinkService = require("./services/quazlink.service");
 const {
   isR2Configured,
@@ -1660,6 +1661,10 @@ app.use("/api/debts", debtsRoutes);
 const ownerRoutes = require("./owner/owner.routes");
 app.use("/owner", ownerRoutes);
 app.use("/api/owner", ownerRoutes);
+
+const surveillanceRoutes = require("./surveillance/surveillance.routes");
+app.use("/api/surveillance", authMiddleware, surveillanceRoutes);
+app.use("/surveillance", authMiddleware, surveillanceRoutes);
 
 const productsRoutes = require("./modules/products/products.routes");
 
@@ -6162,6 +6167,15 @@ app.post("/invoices/retail", async (req, res) => {
       });
     }
 
+    surveillanceService.logActivity({
+      req,
+      actionType: "INVOICE_CREATE",
+      entityType: "invoice",
+      entityId: invoiceId,
+      description: `إنشاء فاتورة قطاعي #${invoiceId} للعميل: ${customer_name || 'نقدي'} بإجمالي ${final_total} ج (مدفوع: ${paid_amount || 0} ج)`,
+      details: { total: final_total, paid: paid_amount, remaining: remaining_amount, customer: customer_name },
+    });
+
     res.json({
       success: true,
       invoice_id: invoiceId,
@@ -7718,6 +7732,15 @@ SET
           );
       });
     }
+
+    surveillanceService.logActivity({
+      req,
+      actionType: "INVOICE_CREATE",
+      entityType: "invoice",
+      entityId: invoiceId,
+      description: `إنشاء فاتورة قطاعي #${invoiceId} للعميل: ${customer_name || 'نقدي'} بإجمالي ${final_total} ج (مدفوع: ${paid_amount || 0} ج)`,
+      details: { total: final_total, paid: paid_amount, remaining: remaining_amount, customer: customer_name },
+    });
 
     res.json({
       success: true,
@@ -15816,37 +15839,6 @@ app.post("/login", loginLimiter, async (req, res) => {
 
     const username = rawUsername.trim();
     if (!username || username.length > 100 || password.length > 256) {
-      return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
-    }
-
-    const clientIp =
-      req.headers["cf-connecting-ip"] ||
-      (req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : null) ||
-      req.ip;
-    const userAgent = req.headers["user-agent"] || "";
-    const deviceInfo = parseDeviceDetails(userAgent).formatted;
-
-    const result = await pool.query(`SELECT * FROM users WHERE username = $1`, [
-      username,
-    ]);
-
-    if (!result.rows.length) {
-      // 🛡️ تسجيل محاولة دخول فاشلة (مستخدم غير معروف)
-      pool
-        .query(
-          `INSERT INTO user_activity (user_id, username, action, ip_address, user_agent, device_info)
-           VALUES ($1, $2, 'failed_login', $3, $4, $5)`,
-          [0, username.slice(0, 100), clientIp, userAgent, deviceInfo],
-        )
-        .catch(() => {});
-
-      return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
-    }
-
-    const user = result.rows[0];
-
-    // 🛡️ فحص الحسابات المعطلة إن وُجدت
-    if (user.is_active === false) {
       return res.status(403).json({ error: "هذا الحساب معطل، يرجى مراجعة الإدارة" });
     }
 
@@ -17190,6 +17182,7 @@ const io = new Server(server, {
 });
 
 app.set("io", io);
+surveillanceService.setSocketIO(io);
 
 // ===== Cross-Worker Cluster Sync via PostgreSQL LISTEN / NOTIFY =====
 let clusterListener = null;
