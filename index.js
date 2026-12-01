@@ -16037,6 +16037,38 @@ app.post("/login", loginLimiter, async (req, res) => {
 
     const username = rawUsername.trim();
     if (!username || username.length > 100 || password.length > 256) {
+      return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
+    }
+
+    const clientIp =
+      req.headers["cf-connecting-ip"] ||
+      (req.headers["x-forwarded-for"]
+        ? String(req.headers["x-forwarded-for"]).split(",")[0].trim()
+        : null) ||
+      req.ip;
+    const userAgent = req.headers["user-agent"] || "";
+    const deviceInfo = JSON.stringify(parseDeviceDetails(userAgent));
+
+    const result = await pool.query(`SELECT * FROM users WHERE username = $1`, [
+      username,
+    ]);
+
+    if (!result.rows.length) {
+      pool
+        .query(
+          `INSERT INTO user_activity (user_id, username, action, ip_address, user_agent, device_info)
+           VALUES ($1, $2, 'failed_login', $3, $4, $5)`,
+          [0, username.slice(0, 100), clientIp, userAgent, deviceInfo],
+        )
+        .catch(() => {});
+
+      return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
+    }
+
+    const user = result.rows[0];
+
+    // 🛡️ فحص الحسابات المعطلة إن وُجدت
+    if (user.is_active === false) {
       return res.status(403).json({ error: "هذا الحساب معطل، يرجى مراجعة الإدارة" });
     }
 
