@@ -6167,14 +6167,27 @@ app.post("/invoices/retail", async (req, res) => {
       });
     }
 
-    surveillanceService.logActivity({
-      req,
-      actionType: "INVOICE_CREATE",
-      entityType: "invoice",
-      entityId: invoiceId,
-      description: `إنشاء فاتورة قطاعي #${invoiceId} للعميل: ${customer_name || 'نقدي'} بإجمالي ${final_total} ج (مدفوع: ${paid_amount || 0} ج)`,
-      details: { total: final_total, paid: paid_amount, remaining: remaining_amount, customer: customer_name },
-    });
+    try {
+      const partyName =
+        movement_type === "purchase"
+          ? supplier_name || customer_name || "مورد"
+          : customer_name || "نقدي";
+      surveillanceService.logActivity({
+        req,
+        actionType: "INVOICE_CREATE",
+        entityType: "invoice",
+        entityId: invoiceId,
+        description: `إنشاء فاتورة قطاعي #${invoiceId} (${partyName}) بإجمالي ${final_total} ج (مدفوع: ${paid_amount || 0} ج)`,
+        details: {
+          total: Number(final_total || 0),
+          paid: Number(paid_amount || 0),
+          remaining: Number(remaining_amount || 0),
+          customer: partyName,
+        },
+      });
+    } catch (logErr) {
+      console.error("[Surveillance] Non-fatal logActivity error:", logErr.message);
+    }
 
     res.json({
       success: true,
@@ -7878,14 +7891,28 @@ SET
       });
     }
 
-    surveillanceService.logActivity({
-      req,
-      actionType: "INVOICE_CREATE",
-      entityType: "invoice",
-      entityId: invoiceId,
-      description: `إنشاء فاتورة قطاعي #${invoiceId} للعميل: ${customer_name || 'نقدي'} بإجمالي ${final_total} ج (مدفوع: ${paid_amount || 0} ج)`,
-      details: { total: final_total, paid: paid_amount, remaining: remaining_amount, customer: customer_name },
-    });
+    try {
+      const partyName =
+        movement_type === "purchase"
+          ? supplier_name || customer_name || "مورد"
+          : customer_name || "نقدي";
+      surveillanceService.logActivity({
+        req,
+        actionType: "INVOICE_EDIT",
+        entityType: "invoice",
+        entityId: invoiceId,
+        description: `تعديل فاتورة جملة #${invoiceId} (${partyName}) بإجمالي ${total} ج (مدفوع: ${paid_amount || 0} ج - المتبقي: ${remaining} ج)`,
+        details: {
+          total: Number(total || 0),
+          paid: Number(paid_amount || 0),
+          remaining: Number(remaining || 0),
+          party: partyName,
+          movement_type,
+        },
+      });
+    } catch (logErr) {
+      console.error("[Surveillance] Non-fatal logActivity error:", logErr.message);
+    }
 
     res.json({
       success: true,
