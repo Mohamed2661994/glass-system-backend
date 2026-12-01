@@ -12777,6 +12777,30 @@ app.get("/cash/opening-balance", authMiddleware, async (req, res) => {
       req.query.hide_market_customers === "1" ||
       req.query.hide_market_customers === "true";
 
+    // Wholesale (Branch 2) became cumulative starting 2026-12-01; ignore legacy pre-Dec-1 balances.
+    const WHOLESALE_CUMULATIVE_START_DATE = "2026-12-01";
+    const isWholesale = branch_id === 2;
+    if (isWholesale && String(rawBeforeDate) <= WHOLESALE_CUMULATIVE_START_DATE) {
+      return res.json({
+        success: true,
+        data: {
+          branch_id,
+          before_date: rawBeforeDate,
+          prev_total_in: 0,
+          prev_total_out: 0,
+          opening_balance: 0,
+          last_prev_date: null,
+        },
+      });
+    }
+
+    const wholesaleFloorIn = isWholesale
+      ? `AND ci.transaction_date >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date`
+      : "";
+    const wholesaleFloorOut = isWholesale
+      ? `AND co.transaction_date >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date`
+      : "";
+
     const query = `
       SELECT
         COALESCE(
@@ -12789,6 +12813,7 @@ app.get("/cash/opening-balance", authMiddleware, async (req, res) => {
            FROM cash_in ci
            WHERE ci.branch_id = $1 
              AND ci.transaction_date < $2::date
+             ${wholesaleFloorIn}
              AND (ci.notes IS NULL OR ci.notes NOT LIKE '%{{discount_diff}}%')
              AND (
                $3::boolean = false 
@@ -12804,13 +12829,14 @@ app.get("/cash/opening-balance", authMiddleware, async (req, res) => {
            FROM cash_out co
            WHERE co.branch_id = $1 
              AND co.transaction_date < $2::date
+             ${wholesaleFloorOut}
           ), 0
         ) AS prev_total_out,
         (
           SELECT to_char(MAX(d), 'YYYY-MM-DD') FROM (
-            SELECT MAX(transaction_date) as d FROM cash_in WHERE branch_id = $1 AND transaction_date < $2::date
+            SELECT MAX(transaction_date) as d FROM cash_in ci WHERE ci.branch_id = $1 AND ci.transaction_date < $2::date ${wholesaleFloorIn}
             UNION ALL
-            SELECT MAX(transaction_date) as d FROM cash_out WHERE branch_id = $1 AND transaction_date < $2::date
+            SELECT MAX(transaction_date) as d FROM cash_out co WHERE co.branch_id = $1 AND co.transaction_date < $2::date ${wholesaleFloorOut}
           ) t
         ) AS last_prev_date
     `;

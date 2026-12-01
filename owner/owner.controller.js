@@ -668,7 +668,9 @@ async function refreshOwnerCache(req, res) {
 /**
  * Helper: Build a single branch's complete 4-pillar view from aggregated data
  */
-function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy) {
+const WHOLESALE_CUMULATIVE_START_DATE = "2026-12-01";
+
+function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative = true) {
   const sumBreakdowns = (a, b) => ({
     expenses: Math.round((a.expenses + b.expenses) * 100) / 100,
     purchases: Math.round((a.purchases + b.purchases) * 100) / 100,
@@ -678,9 +680,10 @@ function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, peri
   });
 
   // Branch 1 (Showroom / Retail): carries over opening balance daily (includeOpeningBalance = true)
-  // Branch 2 (Warehouses / Wholesale): daily/period actual cash only, NO lifetime carryover (matches /cash/summary isWholesaleUser rule)
+  // Branch 2 (Warehouses / Wholesale): cumulative starting 2026-12-01 (no pre-Dec-1 carryover)
   const branch1ActualCash = cashByBranch[1].net;
   const branch2ActualPeriodCash = Math.round((periodCashInByBranch[2] - periodExpensesByBranch[2].total) * 100) / 100;
+  const branch2ActualCash = isWholesaleCumulative ? cashByBranch[2].net : branch2ActualPeriodCash;
 
   let usesOpeningBalance = true;
   let cashBalance = 0;
@@ -740,15 +743,15 @@ function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, peri
     supplierPayables = supB1;
     supplierCount = supB1Count;
   } else if (branchKey === "2") {
-    // Warehouse (Branch 2): Period-scoped actual cash drawer (NO ghost lifetime carryover!)
-    usesOpeningBalance = false;
-    cashBalance = branch2ActualPeriodCash;
-    lifetimeCashIn = periodCashInByBranch[2];
-    lifetimeCashOut = periodExpensesByBranch[2].total;
-    openingIn = 0;
-    openingOut = 0;
-    openingBalance = 0;
-    lifetimeOutBreakdown = periodExpensesByBranch[2].breakdown;
+    // Warehouse (Branch 2): cumulative starting 2026-12-01; period-only for pre-Dec-1 dates
+    usesOpeningBalance = isWholesaleCumulative;
+    cashBalance = branch2ActualCash;
+    lifetimeCashIn = isWholesaleCumulative ? cashByBranch[2].in : periodCashInByBranch[2];
+    lifetimeCashOut = isWholesaleCumulative ? cashByBranch[2].out : periodExpensesByBranch[2].total;
+    openingIn = isWholesaleCumulative ? cashByBranch[2].openingIn : 0;
+    openingOut = isWholesaleCumulative ? cashByBranch[2].openingOut : 0;
+    openingBalance = isWholesaleCumulative ? cashByBranch[2].openingNet : 0;
+    lifetimeOutBreakdown = isWholesaleCumulative ? cashByBranch[2].breakdown : periodExpensesByBranch[2].breakdown;
     periodSales = periodSalesByBranch[2].sales;
     periodPaid = periodSalesByBranch[2].paid;
     periodExpenses = periodExpensesByBranch[2].total;
@@ -765,15 +768,21 @@ function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, peri
     supplierPayables = supB2;
     supplierCount = supB2Count;
   } else {
-    // Combined All Branches: Showroom cumulative + Warehouse period actual
+    // Combined All Branches: Showroom cumulative + Warehouse cumulative (from 2026-12-01)
     usesOpeningBalance = true;
-    cashBalance = Math.round((branch1ActualCash + branch2ActualPeriodCash) * 100) / 100;
-    lifetimeCashIn = Math.round((cashByBranch[1].in + periodCashInByBranch[2]) * 100) / 100;
-    lifetimeCashOut = Math.round((cashByBranch[1].out + periodExpensesByBranch[2].total) * 100) / 100;
-    openingIn = cashByBranch[1].openingIn;
-    openingOut = cashByBranch[1].openingOut;
-    openingBalance = cashByBranch[1].openingNet;
-    lifetimeOutBreakdown = sumBreakdowns(cashByBranch[1].breakdown, periodExpensesByBranch[2].breakdown);
+    cashBalance = Math.round((branch1ActualCash + branch2ActualCash) * 100) / 100;
+    const b2CumIn = isWholesaleCumulative ? cashByBranch[2].in : periodCashInByBranch[2];
+    const b2CumOut = isWholesaleCumulative ? cashByBranch[2].out : periodExpensesByBranch[2].total;
+    const b2OpenIn = isWholesaleCumulative ? cashByBranch[2].openingIn : 0;
+    const b2OpenOut = isWholesaleCumulative ? cashByBranch[2].openingOut : 0;
+    const b2OpenNet = isWholesaleCumulative ? cashByBranch[2].openingNet : 0;
+    const b2Break = isWholesaleCumulative ? cashByBranch[2].breakdown : periodExpensesByBranch[2].breakdown;
+    lifetimeCashIn = Math.round((cashByBranch[1].in + b2CumIn) * 100) / 100;
+    lifetimeCashOut = Math.round((cashByBranch[1].out + b2CumOut) * 100) / 100;
+    openingIn = Math.round((cashByBranch[1].openingIn + b2OpenIn) * 100) / 100;
+    openingOut = Math.round((cashByBranch[1].openingOut + b2OpenOut) * 100) / 100;
+    openingBalance = Math.round((cashByBranch[1].openingNet + b2OpenNet) * 100) / 100;
+    lifetimeOutBreakdown = sumBreakdowns(cashByBranch[1].breakdown, b2Break);
     periodSales = Math.round((periodSalesByBranch[1].sales + periodSalesByBranch[2].sales) * 100) / 100;
     periodPaid = Math.round((periodSalesByBranch[1].paid + periodSalesByBranch[2].paid) * 100) / 100;
     periodExpenses = Math.round((periodExpensesByBranch[1].total + periodExpensesByBranch[2].total) * 100) / 100;
@@ -940,6 +949,7 @@ async function getOwnerMetrics(req, res) {
             ), 0)::numeric AS total_in
           FROM cash_in
           WHERE COALESCE(transaction_date, created_at::date) <= $1::date
+            AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
             AND (notes IS NULL OR notes NOT LIKE '%{{discount_diff}}%')
           GROUP BY branch_id
           `,
@@ -950,6 +960,7 @@ async function getOwnerMetrics(req, res) {
           SELECT branch_id, entry_type, COALESCE(SUM(amount), 0)::numeric AS total_out
           FROM cash_out
           WHERE COALESCE(transaction_date, created_at::date) <= $1::date
+            AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
           GROUP BY branch_id, entry_type
           `,
           [dateRange.to]
@@ -966,6 +977,7 @@ async function getOwnerMetrics(req, res) {
             ), 0)::numeric AS total_in
           FROM cash_in
           WHERE COALESCE(transaction_date, created_at::date) < $1::date
+            AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
             AND (notes IS NULL OR notes NOT LIKE '%{{discount_diff}}%')
           GROUP BY branch_id
           `,
@@ -976,6 +988,7 @@ async function getOwnerMetrics(req, res) {
           SELECT branch_id, COALESCE(SUM(amount), 0)::numeric AS total_out
           FROM cash_out
           WHERE COALESCE(transaction_date, created_at::date) < $1::date
+            AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
           GROUP BY branch_id
           `,
           [dateRange.from]
@@ -1116,10 +1129,13 @@ async function getOwnerMetrics(req, res) {
       }
 
       // Build ALL 3 branch views simultaneously for 0ms client-side switching!
+      const isWholesaleCumulative = Boolean(
+        dateRange.to && dateRange.to >= WHOLESALE_CUMULATIVE_START_DATE
+      );
       pillarsByBranch = {
-        all: compileBranchPillars("all", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy),
-        "1": compileBranchPillars("1", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy),
-        "2": compileBranchPillars("2", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy),
+        all: compileBranchPillars("all", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
+        "1": compileBranchPillars("1", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
+        "2": compileBranchPillars("2", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
       };
 
       // Cache in RAM (evict oldest if > 20 periods stored)
@@ -1382,6 +1398,7 @@ async function getOwnerTrends(req, res) {
                 COALESCE(SUM(CASE WHEN source_type = 'invoice' THEN COALESCE(paid_amount, 0) ELSE COALESCE(amount, 0) END), 0)::numeric AS total_in
          FROM cash_in
          WHERE COALESCE(transaction_date, created_at::date) < $1::date
+           AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
            AND (notes IS NULL OR notes NOT LIKE '%{{discount_diff}}%')
          GROUP BY branch_id`,
         [windowFrom]
@@ -1391,6 +1408,7 @@ async function getOwnerTrends(req, res) {
         `SELECT branch_id, COALESCE(SUM(amount), 0)::numeric AS total_out
          FROM cash_out
          WHERE COALESCE(transaction_date, created_at::date) < $1::date
+           AND (branch_id <> 2 OR COALESCE(transaction_date, created_at::date) >= '${WHOLESALE_CUMULATIVE_START_DATE}'::date)
          GROUP BY branch_id`,
         [windowFrom]
       ),
@@ -1655,8 +1673,8 @@ async function getOwnerTrends(req, res) {
 
     const finalizeBranchSeries = (bId) => {
       const rows = bucketKeys.map((k) => maps[bId].get(k));
-      // Branch 1 (Showroom) carries opening balance daily; Branch 2 (Warehouses) is pure period/daily drawer cash (NO lifetime carryover — matches Pillar 1 & /cash/summary)
-      let runningCash = bId === 1 ? openingNet[1] : 0;
+      // Branch 1 carries opening balance daily; Branch 2 carries cumulative balance from 2026-12-01 onward
+      let runningCash = bId === 1 ? openingNet[1] : openingNet[2];
       for (const row of rows) {
         row.sales = round2(row.sales);
         row.cashIn = round2(row.cashIn);
@@ -1670,10 +1688,7 @@ async function getOwnerTrends(req, res) {
           showroomSettlement: round2(row.outBreakdown.showroomSettlement),
         };
         row.netFlow = round2(row.cashIn - row.cashOut);
-        if (bId === 1) {
-          runningCash = round2(runningCash + row.netFlow);
-          row.cashBalance = runningCash;
-        } else if (isHourly) {
+        if (bId === 1 || isHourly || row.key >= WHOLESALE_CUMULATIVE_START_DATE) {
           runningCash = round2(runningCash + row.netFlow);
           row.cashBalance = runningCash;
         } else {
