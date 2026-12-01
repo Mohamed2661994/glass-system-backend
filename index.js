@@ -6935,6 +6935,151 @@ app.delete(
   },
 );
 
+/* ================================
+   🖨️ DAILY INVOICES PRINT BATCH
+   جلب كل فواتير اليوم/الفترة بالتفاصيل في استعلام واحد لتصويرها في PDF اليومية
+================================= */
+app.get("/invoices/daily-print-batch", authMiddleware, async (req, res) => {
+  try {
+    const rawBranch = req.query.branch_id;
+    const branchId =
+      req.user.role === "admin" && rawBranch
+        ? Number(rawBranch)
+        : Number(req.user.branch_id);
+
+    if (!Number.isInteger(branchId) || branchId <= 0) {
+      return res.status(400).json({ error: "رقم الفرع غير صحيح" });
+    }
+
+    const todayCairo = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Africa/Cairo",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+
+    const dateFrom = String(req.query.date_from || todayCairo).trim();
+    const dateTo = String(req.query.date_to || dateFrom).trim();
+
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(dateFrom) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(dateTo)
+    ) {
+      return res
+        .status(400)
+        .json({ error: "صيغة التاريخ غير صحيحة (YYYY-MM-DD)" });
+    }
+
+    const result = await pool.query(
+      `
+      WITH target_invoices AS (
+        SELECT ti.*
+        FROM invoices ti
+        WHERE ti.branch_id = $1
+          AND COALESCE(ti.invoice_date, ti.created_at::date) >= $2::date
+          AND COALESCE(ti.invoice_date, ti.created_at::date) <= $3::date
+        ORDER BY COALESCE(ti.invoice_date, ti.created_at::date) ASC, ti.id ASC
+      ),
+      invoice_lines AS (
+        SELECT
+          ii.invoice_id,
+          ii.id AS _line_id,
+          ii.product_id,
+          ii.product_name,
+          ii.package,
+          ii.price,
+          ii.quantity,
+          ii.discount,
+          ii.total,
+          COALESCE(ii.variant_id, 0) AS variant_id,
+          COALESCE(ii.is_return, false) AS is_return,
+          COALESCE(ii.is_clearance, false) AS is_clearance,
+          p.manufacturer
+        FROM invoice_items ii
+        JOIN target_invoices ti ON ti.id = ii.invoice_id
+        LEFT JOIN products p ON p.id = ii.product_id
+      )
+      SELECT
+        ti.id,
+        ti.branch_id,
+        ti.invoice_type,
+        ti.movement_type,
+        ti.invoice_date,
+        ti.created_at,
+        ti.customer_name,
+        ti.customer_phone,
+        ti.supplier_name,
+        ti.supplier_phone,
+        ti.subtotal,
+        COALESCE(ti.manual_discount, 0) AS extra_discount,
+        COALESCE(ti.manual_discount, 0) AS manual_discount,
+        ti.discount_total,
+        ti.total,
+        ti.previous_balance,
+        ti.additional_amount,
+        ti.paid_amount,
+        ti.remaining_amount,
+        ti.payment_status,
+        ti.apply_items_discount,
+        COALESCE(ti.is_return, false) AS is_return,
+        ti.created_by_name,
+        ti.updated_by_name,
+        COALESCE(
+          (
+            SELECT json_agg(
+              json_build_object(
+                'product_id', il.product_id,
+                'product_name', il.product_name,
+                'package', il.package,
+                'price', il.price,
+                'quantity', il.quantity,
+                'discount', il.discount,
+                'total', il.total,
+                'variant_id', il.variant_id,
+                'is_return', il.is_return,
+                'is_clearance', il.is_clearance,
+                'manufacturer', il.manufacturer
+              )
+              ORDER BY il._line_id
+            )
+            FROM invoice_lines il
+            WHERE il.invoice_id = ti.id
+          ),
+          '[]'::json
+        ) AS items
+      FROM target_invoices ti
+      ORDER BY COALESCE(ti.invoice_date, ti.created_at::date) ASC, ti.id ASC
+      `,
+      [branchId, dateFrom, dateTo],
+    );
+
+    const invoices = result.rows.map((inv) => {
+      const items = Array.isArray(inv.items) ? inv.items : [];
+      const items_discount = items.reduce(
+        (sum, it) => sum + Number(it.discount || 0) * Number(it.quantity || 0),
+        0,
+      );
+      return {
+        ...inv,
+        items_discount,
+        items,
+      };
+    });
+
+    res.json({
+      success: true,
+      branch_id: branchId,
+      date_from: dateFrom,
+      date_to: dateTo,
+      count: invoices.length,
+      invoices,
+    });
+  } catch (err) {
+    console.error("GET /invoices/daily-print-batch ERROR:", err);
+    res.status(500).json({ error: "فشل تحميل فواتير اليوم للطباعة" });
+  }
+});
+
 app.get("/invoices/:id/edit", async (req, res) => {
   const invoiceId = Number(req.params.id);
   if (!Number.isInteger(invoiceId) || invoiceId <= 0) {
