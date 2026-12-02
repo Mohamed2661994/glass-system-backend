@@ -265,9 +265,23 @@ async function getActivityFeed({
       values.push(Number(branchId));
     }
 
-    if (actionType) {
-      conditions.push(`action_type = $${idx++}`);
-      values.push(actionType);
+    if (actionType && actionType !== "all") {
+      if (actionType === "SENSITIVE") {
+        conditions.push(
+          `(action_type ILIKE '%EDIT%' OR action_type ILIKE '%UPDATE%' OR action_type ILIKE '%DELETE%' OR action_type ILIKE '%VOID%')`,
+        );
+      } else if (actionType === "INVOICE_EDIT") {
+        conditions.push(`(action_type IN ('INVOICE_EDIT', 'INVOICE_UPDATE'))`);
+      } else if (actionType === "ACTION_DELETE") {
+        conditions.push(`(action_type ILIKE '%DELETE%' OR action_type ILIKE '%VOID%')`);
+      } else if (actionType === "CASH_ENTRY") {
+        conditions.push(`(action_type ILIKE '%CASH%')`);
+      } else if (actionType === "STOCK_RECONCILE") {
+        conditions.push(`(action_type ILIKE '%STOCK%' OR action_type ILIKE '%RECONCILE%')`);
+      } else {
+        conditions.push(`action_type = $${idx++}`);
+        values.push(actionType);
+      }
     }
 
     if (entityType) {
