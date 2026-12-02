@@ -1910,8 +1910,9 @@ exports.getSupplierBalances = async (req, res) => {
     }
 
     if (warehouse_id) {
-      const isBranch2 = Number(warehouse_id) === 2;
-      if (isBranch2) {
+      const supportsVerification =
+        Number(warehouse_id) === 1 || Number(warehouse_id) === 2;
+      if (supportsVerification) {
         await ensureSupplierVerificationsTable();
       }
       const p = `$${idx++}`;
@@ -1923,10 +1924,10 @@ exports.getSupplierBalances = async (req, res) => {
       const payToCond = toParam ? ` AND COALESCE(transaction_date, created_at::date) <= ${toParam}::date` : "";
       const adjToCond = toParam ? ` AND adjustment_date <= ${toParam}::date` : "";
       const verifiedBranchCond =
-        isBranch2 && !toParam
-          ? `\n          OR EXISTS (SELECT 1 FROM supplier_branch_verifications WHERE supplier_id = s.id AND branch_id = 2 AND is_verified = true)`
+        supportsVerification && !toParam
+          ? `\n          OR EXISTS (SELECT 1 FROM supplier_branch_verifications WHERE supplier_id = s.id AND branch_id = ${p} AND is_verified = true)`
           : "";
-      // Show suppliers that have activity in this branch (plus verified wholesale suppliers in Branch 2)
+      // Show suppliers that have activity in this branch (plus branch-verified suppliers in Branch 1 or Branch 2)
       conditions.push(
         `(EXISTS (SELECT 1 FROM invoices WHERE supplier_id = s.id AND movement_type = 'purchase' AND is_void IS NOT TRUE AND branch_id = ${p}${invToCond})
           OR EXISTS (SELECT 1 FROM cash_out WHERE supplier_id = s.id AND entry_type = 'supplier_payment' AND invoice_id IS NULL AND branch_id = ${p}${payToCond})

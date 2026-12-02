@@ -4435,7 +4435,7 @@ async function resolveSupplierForInvoice(
     }
   }
 
-  if (!sId && Number(branchId) === 2 && normInputName) {
+  if (!sId && (Number(branchId) === 1 || Number(branchId) === 2) && normInputName) {
     await ensureSupplierVerificationsTable();
     const verifiedFallback = await client.query(
       `
@@ -4443,13 +4443,13 @@ async function resolveSupplierForInvoice(
       FROM suppliers s
       INNER JOIN supplier_branch_verifications sbv
         ON sbv.supplier_id = s.id
-       AND sbv.branch_id = 2
+       AND sbv.branch_id = $2
        AND sbv.is_verified = true
       WHERE ${SUPPLIER_NAME_NORM_SQL} = $1
       ORDER BY s.id ASC
       LIMIT 1
       `,
-      [normInputName],
+      [normInputName, Number(branchId)],
     );
 
     if (verifiedFallback.rows.length > 0) {
@@ -4493,7 +4493,7 @@ app.get("/suppliers/search", async (req, res) => {
 
     const phoneSubquery = `(SELECT phone FROM supplier_phones WHERE supplier_id = s.id ORDER BY id ASC LIMIT 1)`;
 
-    if (requestedBranch === 2) {
+    if (requestedBranch === 1 || requestedBranch === 2) {
       if (!cleanTerm) {
         const result = await pool.query(
           `
@@ -4505,11 +4505,12 @@ app.get("/suppliers/search", async (req, res) => {
           FROM suppliers s
           INNER JOIN supplier_branch_verifications sbv
             ON sbv.supplier_id = s.id
-           AND sbv.branch_id = 2
+           AND sbv.branch_id = $1
            AND sbv.is_verified = true
           ORDER BY s.name ASC
           LIMIT 50
           `,
+          [requestedBranch],
         );
         return res.json(result.rows);
       }
@@ -4524,6 +4525,7 @@ app.get("/suppliers/search", async (req, res) => {
         `%${escapedRawTerm}%`,  // $2: raw phone substring
         normTerm,               // $3: normalized exact match
         `${escapedNormTerm}%`,  // $4: normalized prefix match
+        requestedBranch,        // $5: branch_id (1 or 2)
       ];
 
       let multiTokenClause = "FALSE";
@@ -4542,13 +4544,13 @@ app.get("/suppliers/search", async (req, res) => {
             OR EXISTS (
               SELECT 1 FROM invoices i
               WHERE i.supplier_id = s.id
-                AND i.branch_id = 2
+                AND i.branch_id = $5
                 AND i.is_void IS NOT TRUE
             )
             OR EXISTS (
               SELECT 1 FROM cash_out co
               WHERE co.supplier_id = s.id
-                AND co.branch_id = 2
+                AND co.branch_id = $5
             )
           )`;
 
@@ -4561,7 +4563,7 @@ app.get("/suppliers/search", async (req, res) => {
                sbv.verified_at
         FROM suppliers s
         LEFT JOIN supplier_branch_verifications sbv
-          ON sbv.supplier_id = s.id AND sbv.branch_id = 2
+          ON sbv.supplier_id = s.id AND sbv.branch_id = $5
         WHERE ${branchPoolClause}
           AND (
             ${SUPPLIER_NAME_NORM_SQL} ILIKE $1 ESCAPE '\\'
@@ -4624,7 +4626,7 @@ app.get("/suppliers", async (req, res) => {
 
     await ensureSupplierVerificationsTable();
 
-    if (requestedBranch === 2) {
+    if (requestedBranch === 1 || requestedBranch === 2) {
       let query = `
         SELECT s.id,
                s.name,
@@ -4637,10 +4639,10 @@ app.get("/suppliers", async (req, res) => {
         FROM suppliers s
         LEFT JOIN supplier_phones sp ON sp.supplier_id = s.id
         LEFT JOIN supplier_branch_verifications sbv
-          ON sbv.supplier_id = s.id AND sbv.branch_id = 2
+          ON sbv.supplier_id = s.id AND sbv.branch_id = $1
       `;
       const conditions = [];
-      const params = [];
+      const params = [requestedBranch];
 
       if (verifiedOnly) {
         conditions.push(`COALESCE(sbv.is_verified, false) = true`);
@@ -4703,19 +4705,20 @@ app.get("/suppliers/:id", async (req, res) => {
     );
     await ensureSupplierVerificationsTable();
 
+    const supportsBranchVerification = requestedBranch === 1 || requestedBranch === 2;
     const supplierRes = await pool.query(
-      requestedBranch === 2
+      supportsBranchVerification
         ? `
           SELECT s.id, s.name,
                  COALESCE(sbv.is_verified, false) AS is_verified,
                  sbv.verified_at
           FROM suppliers s
           LEFT JOIN supplier_branch_verifications sbv
-            ON sbv.supplier_id = s.id AND sbv.branch_id = 2
+            ON sbv.supplier_id = s.id AND sbv.branch_id = $2
           WHERE s.id = $1
           `
         : `SELECT id, name, false AS is_verified, NULL::timestamptz AS verified_at FROM suppliers WHERE id = $1`,
-      [id],
+      supportsBranchVerification ? [id, requestedBranch] : [id],
     );
     if (!supplierRes.rows.length)
       return res.status(404).json({ error: "مورد غير موجود" });
@@ -4732,7 +4735,7 @@ app.get("/suppliers/:id", async (req, res) => {
   }
 });
 
-// Toggle supplier verification for Main Warehouse (branch_id = 2 ONLY, admin ONLY)
+// Toggle supplier verification for Showroom (branch_id = 1) or Main Warehouse (branch_id = 2) — admin ONLY
 app.patch("/suppliers/:id/verification", authMiddleware, async (req, res) => {
   try {
     const user = req.user;
@@ -4743,9 +4746,9 @@ app.patch("/suppliers/:id/verification", authMiddleware, async (req, res) => {
     }
 
     const branchId = Number(req.body?.branch_id ?? user.branch_id ?? 0);
-    if (branchId !== 2) {
+    if (branchId !== 1 && branchId !== 2) {
       return res.status(403).json({
-        error: "اعتماد الموردين متاح لفرع المخزن الرئيسي فقط (branch_id = 2)",
+        error: "اعتماد الموردين متاح لفرعي المعرض (1) والمخزن الرئيسي (2) فقط",
       });
     }
 
@@ -4777,7 +4780,7 @@ app.patch("/suppliers/:id/verification", authMiddleware, async (req, res) => {
           verified_at = NOW()
       RETURNING branch_id, supplier_id, is_verified, verified_at
       `,
-      [2, supplierId, nextVerified, user.id || null],
+      [branchId, supplierId, nextVerified, user.id || null],
     );
 
     const io = req.app.get("io");
@@ -4785,7 +4788,7 @@ app.patch("/suppliers/:id/verification", authMiddleware, async (req, res) => {
       io.emit("data:suppliers", {
         action: "update",
         supplier_id: supplierId,
-        branch_id: 2,
+        branch_id: branchId,
         is_verified: nextVerified,
       });
     }
@@ -5469,6 +5472,9 @@ app.post("/invoices", authMiddleware, async (req, res) => {
         [customer_name || null, supplier_name || null, movement_type, total, paid_amount],
       ),
       (async () => {
+        if (movement_type === "purchase") {
+          return { id: null, name: null, isNew: false };
+        }
         const custRes = await resolveCustomerForInvoice(
           client,
           customer_name,
@@ -5494,8 +5500,13 @@ app.post("/invoices", authMiddleware, async (req, res) => {
         );
       })(),
     ]);
-    const customerId = customerResolution.id;
-    const resolvedCustomerName = customerResolution.name || customer_name || null;
+    const customerId = movement_type === "purchase" ? null : customerResolution.id;
+    const resolvedCustomerName =
+      movement_type === "purchase"
+        ? null
+        : customerResolution.name || customer_name || null;
+    const resolvedCustomerPhone =
+      movement_type === "purchase" ? null : customer_phone || null;
     const supplierId = supplierResolution.id;
     const resolvedSupplierName = supplierResolution.name;
 
@@ -5546,7 +5557,7 @@ VALUES
         invoice_date || getCairoDate(),
         customerId,
         resolvedCustomerName,
-        customer_phone,
+        resolvedCustomerPhone,
         Number(previous_balance) || 0,
         Number(additional_amount) || 0,
         subtotal,
@@ -5954,6 +5965,9 @@ app.post("/invoices/retail", async (req, res) => {
         [customer_name || null, supplier_name || null, movement_type, Number(final_total), Number(paid_amount || 0)],
       ),
       (async () => {
+        if (movement_type === "purchase") {
+          return { id: null, name: null, isNew: false };
+        }
         const custRes = await resolveCustomerForInvoice(
           client,
           customer_name,
@@ -5970,7 +5984,13 @@ app.post("/invoices/retail", async (req, res) => {
         if (movement_type !== "purchase" || (!supplier_name && !bodySupplierId)) {
           return { id: null, name: null };
         }
-        return resolveSupplierForInvoice(client, supplier_name, supplier_phone, bodySupplierId);
+        return resolveSupplierForInvoice(
+          client,
+          supplier_name,
+          supplier_phone,
+          bodySupplierId,
+          retailBranchId,
+        );
       })(),
     ]);
     if (checkRetailDup.rows.length > 0) {
@@ -5980,8 +6000,13 @@ app.post("/invoices/retail", async (req, res) => {
         duplicate_invoice_id: checkRetailDup.rows[0].id,
       });
     }
-    const customerId = customerResolution.id;
-    const resolvedCustomerName = customerResolution.name || customer_name || null;
+    const customerId = movement_type === "purchase" ? null : customerResolution.id;
+    const resolvedCustomerName =
+      movement_type === "purchase"
+        ? null
+        : customerResolution.name || customer_name || null;
+    const resolvedCustomerPhone =
+      movement_type === "purchase" ? null : customer_phone || null;
     const supplierId = supplierResolution.id;
     const resolvedSupplierName = supplierResolution.name;
 
@@ -6026,7 +6051,7 @@ app.post("/invoices/retail", async (req, res) => {
         invoice_date || getCairoDate(),
         customerId,
         resolvedCustomerName,
-        customer_phone,
+        resolvedCustomerPhone,
         Number(previous_balance) || 0,
         Number(total_before_discount),
         Number(extra_discount || 0),
@@ -6467,8 +6492,9 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       remaining_amount <= 0 ? "paid" : paid_amount > 0 ? "partial" : "unpaid";
 
     let customerId = null;
-    let resolvedCustomerName = customer_name;
-    if (customer_name?.trim()) {
+    let resolvedCustomerName = movement_type === "purchase" ? null : customer_name;
+    const resolvedCustomerPhone = movement_type === "purchase" ? null : customer_phone || null;
+    if (movement_type !== "purchase" && customer_name?.trim()) {
       const custRes = await resolveCustomerForInvoice(
         client,
         customer_name,
@@ -6485,11 +6511,13 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
     // ===== حل المورد لفواتير الشراء =====
     let supplierId = null;
     let resolvedSupplierName = null;
-    if (movement_type === "purchase" && supplier_name) {
+    if (movement_type === "purchase" && (supplier_name || req.body.supplier_id)) {
       const supplierResolution = await resolveSupplierForInvoice(
         client,
         supplier_name,
         supplier_phone,
+        req.body.supplier_id || null,
+        resolvedBranchId,
       );
       supplierId = supplierResolution.id;
       resolvedSupplierName = supplierResolution.name;
@@ -6526,7 +6554,7 @@ RETURNING invoice_revision
       `,
       [
         resolvedCustomerName,
-        customer_phone || null,
+        resolvedCustomerPhone,
         prevBalance,
         subtotal,
         manualDiscount,
@@ -7766,8 +7794,9 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
       remaining <= 0 ? "paid" : paid_amount > 0 ? "partial" : "unpaid";
 
     let customerId = null;
-    let resolvedCustomerName = customer_name;
-    if (customer_name?.trim()) {
+    let resolvedCustomerName = movement_type === "purchase" ? null : customer_name;
+    const resolvedCustomerPhone = movement_type === "purchase" ? null : customer_phone || null;
+    if (movement_type !== "purchase" && customer_name?.trim()) {
       const custRes = await resolveCustomerForInvoice(
         client,
         customer_name,
@@ -7833,7 +7862,7 @@ SET
   `,
       [
         resolvedCustomerName,
-        customer_phone || null,
+        resolvedCustomerPhone,
         Number(previous_balance || 0),
         Number(additional_amount || 0),
         subtotal,
@@ -8530,7 +8559,8 @@ app.get("/customers/:id/last-balance", async (req, res) => {
           customer_id = $1
           OR ($2::text <> '' AND ${CUSTOMER_NAME_CANONICAL_SQL("customer_name")} = $2)
         )
-        AND is_void = false
+        AND movement_type = 'sale'
+        AND is_void IS NOT TRUE
       ORDER BY created_at DESC
       LIMIT 1
       `,
@@ -8561,7 +8591,8 @@ app.get("/customers/:id/last-balance", async (req, res) => {
                 customer_id = $2
                 OR ($3::text <> '' AND ${CUSTOMER_NAME_CANONICAL_SQL("customer_name")} = $3)
               )
-              AND is_void = false
+              AND movement_type = 'sale'
+              AND is_void IS NOT TRUE
           )
         `,
         [customerName, id, customerCanonicalKey],
@@ -8609,7 +8640,7 @@ app.get("/customers/:id/balance", authMiddleware, async (req, res) => {
       ? getCustomerCanonicalKey(customerName)
       : "";
 
-    // remaining_amount من آخر فاتورة
+    // remaining_amount من آخر فاتورة بيع فقط (فصل تام عن فواتير الشراء والموردين)
     const result = await pool.query(
       `
       SELECT remaining_amount
@@ -8621,7 +8652,8 @@ app.get("/customers/:id/balance", authMiddleware, async (req, res) => {
         )
         AND branch_id = $2
         AND invoice_type = $3
-        AND is_void = false
+        AND movement_type = 'sale'
+        AND is_void IS NOT TRUE
       ORDER BY created_at DESC
       LIMIT 1
       `,
@@ -8656,7 +8688,8 @@ app.get("/customers/:id/balance", authMiddleware, async (req, res) => {
               )
               AND branch_id = $2
               AND invoice_type = $4
-              AND is_void = false
+              AND movement_type = 'sale'
+              AND is_void IS NOT TRUE
           )
         `,
         [customerName, branch_id, customerId, invoice_type, customerCanonicalKey],
