@@ -1666,6 +1666,15 @@ const surveillanceRoutes = require("./surveillance/surveillance.routes");
 app.use("/api/surveillance", authMiddleware, surveillanceRoutes);
 app.use("/surveillance", authMiddleware, surveillanceRoutes);
 
+const offlineSyncRoutes = require("./offline-sync/offlineSync.routes");
+const { isUuid: isOfflineClientUuid } = require("./offline-sync/offlineSync.service");
+function extractClientUuid(req) {
+  const raw = req.headers["idempotency-key"] || req.headers["x-client-uuid"] || req.body?.client_uuid || null;
+  return isOfflineClientUuid(raw) ? raw.trim() : null;
+}
+app.use("/api/offline-sync", authMiddleware, offlineSyncRoutes);
+app.use("/offline-sync", authMiddleware, offlineSyncRoutes);
+
 const productsRoutes = require("./modules/products/products.routes");
 
 //app.use("/products", productsRoutes);
@@ -5399,6 +5408,26 @@ app.post("/invoices", authMiddleware, async (req, res) => {
 
     await client.query("BEGIN");
 
+    // 🔐 Unified Frontend/Offline Idempotency (prevents double invoice on network timeout/flapping)
+    const reqClientUuid = extractClientUuid(req);
+    const reqOfflineRef = req.body.offline_ref ? String(req.body.offline_ref).slice(0, 64) : null;
+    if (reqClientUuid) {
+      const existingByUuid = await client.query(
+        `SELECT id, total, paid_amount, remaining_amount, payment_status FROM invoices WHERE client_uuid = $1 LIMIT 1`,
+        [reqClientUuid],
+      );
+      if (existingByUuid.rows.length > 0) {
+        await client.query("ROLLBACK");
+        return res.status(200).json({
+          success: true,
+          deduplicated: true,
+          invoice_id: existingByUuid.rows[0].id,
+          id: existingByUuid.rows[0].id,
+          message: "تم منع التكرار — الفاتورة محفوظة مسبقاً بنفس المعرف",
+        });
+      }
+    }
+
     /* ================== الحسابات ================== */
     let subtotal = 0;
     let items_discount = 0;
@@ -5502,10 +5531,12 @@ app.post("/invoices", authMiddleware, async (req, res) => {
   supplier_name,
   supplier_phone,
   notes,
-  cash_breakdown
+  cash_breakdown,
+  client_uuid,
+  offline_ref
 )
 VALUES
-($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)
       RETURNING id
       `,
       [
@@ -5534,6 +5565,8 @@ VALUES
         supplier_phone || null,
         notes || null,
         cash_breakdown ? JSON.stringify(cash_breakdown) : null,
+        reqClientUuid,
+        reqOfflineRef,
       ],
     );
 
@@ -5875,6 +5908,26 @@ app.post("/invoices/retail", async (req, res) => {
 
     await client.query("BEGIN");
 
+    // 🔐 Unified Frontend/Offline Idempotency (prevents double retail invoice on timeout/flapping)
+    const retailClientUuid = extractClientUuid(req);
+    const retailOfflineRef = req.body.offline_ref ? String(req.body.offline_ref).slice(0, 64) : null;
+    if (retailClientUuid) {
+      const existingRetailByUuid = await client.query(
+        `SELECT id FROM invoices WHERE client_uuid = $1 LIMIT 1`,
+        [retailClientUuid],
+      );
+      if (existingRetailByUuid.rows.length > 0) {
+        await client.query("ROLLBACK");
+        return res.status(200).json({
+          success: true,
+          deduplicated: true,
+          invoice_id: existingRetailByUuid.rows[0].id,
+          id: existingRetailByUuid.rows[0].id,
+          message: "تم منع التكرار — الفاتورة محفوظة مسبقاً بنفس المعرف",
+        });
+      }
+    }
+
     const totalWithPrevious =
       Math.round((Number(final_total) + Number(previous_balance || 0)) * 100) /
       100;
@@ -5959,10 +6012,12 @@ app.post("/invoices/retail", async (req, res) => {
         supplier_name,
         supplier_phone,
         notes,
-        cash_breakdown
+        cash_breakdown,
+        client_uuid,
+        offline_ref
       )
       VALUES
-      ($1,'retail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23)
+      ($1,'retail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
       RETURNING id
       `,
       [
@@ -5989,6 +6044,8 @@ app.post("/invoices/retail", async (req, res) => {
         supplier_phone || null,
         notes || null,
         cash_breakdown ? JSON.stringify(cash_breakdown) : null,
+        retailClientUuid,
+        retailOfflineRef,
       ],
     );
 
@@ -6222,7 +6279,8 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
     const invoiceRes = await client.query(
       `
       SELECT branch_id, movement_type, previous_balance, COALESCE(paid_amount, 0) AS previous_paid_amount,
-             COALESCE(is_return, false) AS is_return, COALESCE(invoice_revision, 0) AS invoice_revision
+             COALESCE(is_return, false) AS is_return, COALESCE(invoice_revision, 0) AS invoice_revision,
+             COALESCE(under_sync_review, false) AS under_sync_review
       FROM invoices
       WHERE id = $1 AND invoice_type = 'retail'
       FOR UPDATE
@@ -6232,6 +6290,13 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
 
     if (!invoiceRes.rows.length) {
       throw new Error("فاتورة قطاعي غير موجودة");
+    }
+    if (invoiceRes.rows[0].under_sync_review) {
+      await client.query("ROLLBACK");
+      return res.status(423).json({
+        error: "هذه الفاتورة قيد مراجعة المزامنة الأوفلاين — لا يمكن تعديلها حتى يحسمها المالك في لوحة التحكم",
+        code: "UNDER_SYNC_REVIEW",
+      });
     }
 
     const {
@@ -7505,7 +7570,8 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
     const invoiceRes = await client.query(
       `
       SELECT branch_id, invoice_type, movement_type, COALESCE(paid_amount, 0) AS previous_paid_amount,
-             COALESCE(is_return, false) AS is_return, COALESCE(invoice_revision, 0) AS invoice_revision
+             COALESCE(is_return, false) AS is_return, COALESCE(invoice_revision, 0) AS invoice_revision,
+             COALESCE(under_sync_review, false) AS under_sync_review
       FROM invoices
       WHERE id = $1
       FOR UPDATE
@@ -7515,6 +7581,13 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
 
     if (!invoiceRes.rows.length) {
       throw new Error("فاتورة غير موجودة");
+    }
+    if (invoiceRes.rows[0].under_sync_review) {
+      await client.query("ROLLBACK");
+      return res.status(423).json({
+        error: "هذه الفاتورة قيد مراجعة المزامنة الأوفلاين — لا يمكن تعديلها حتى يحسمها المالك في لوحة التحكم",
+        code: "UNDER_SYNC_REVIEW",
+      });
     }
 
     const invoice = invoiceRes.rows[0];
@@ -9376,12 +9449,19 @@ app.delete("/invoices/:id", authMiddleware, async (req, res) => {
 
     // 0️⃣ Lock invoice row FIRST (consistent lock order: invoices -> cash_in/cash_out -> prevents deadlocks with PUT)
     const lockInvRes = await client.query(
-      `SELECT id FROM invoices WHERE id = $1 FOR UPDATE`,
+      `SELECT id, COALESCE(under_sync_review, false) AS under_sync_review FROM invoices WHERE id = $1 FOR UPDATE`,
       [invoiceId],
     );
     if (!lockInvRes.rows.length) {
       await client.query("ROLLBACK");
       return res.status(404).json({ error: "الفاتورة غير موجودة" });
+    }
+    if (lockInvRes.rows[0].under_sync_review) {
+      await client.query("ROLLBACK");
+      return res.status(423).json({
+        error: "هذه الفاتورة قيد مراجعة المزامنة الأوفلاين — لا يمكن حذفها حتى يحسمها المالك في لوحة التحكم",
+        code: "UNDER_SYNC_REVIEW",
+      });
     }
 
     // 0.25️⃣ مسح قيد اليومية المرتبط بالفاتورة (لو موجود)
@@ -12358,6 +12438,24 @@ app.post("/cash/out", authMiddleware, async (req, res) => {
     const randomPart = Math.floor(1000 + Math.random() * 9000);
     const permissionNumber = `${datePart}-${randomPart}`;
 
+    // 🔐 Unified Idempotency check for cash_out
+    const cashOutClientUuid = extractClientUuid(req);
+    const cashOutOfflineRef = req.body.offline_ref ? String(req.body.offline_ref).slice(0, 64) : null;
+    if (cashOutClientUuid) {
+      const dupCashOut = await pool.query(
+        `SELECT id, permission_number FROM cash_out WHERE client_uuid = $1 LIMIT 1`,
+        [cashOutClientUuid],
+      );
+      if (dupCashOut.rows.length > 0) {
+        return res.status(200).json({
+          success: true,
+          deduplicated: true,
+          id: dupCashOut.rows[0].id,
+          permission_number: dupCashOut.rows[0].permission_number,
+        });
+      }
+    }
+
     const result = await pool.query(
       `
       INSERT INTO cash_out
@@ -12371,9 +12469,11 @@ app.post("/cash/out", authMiddleware, async (req, res) => {
         entry_type,
         supplier_id,
         debt_id,
-        installment_id
+        installment_id,
+        client_uuid,
+        offline_ref
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
       RETURNING id, permission_number
       `,
       [
@@ -12387,6 +12487,8 @@ app.post("/cash/out", authMiddleware, async (req, res) => {
         safeEntryType === "supplier_payment" ? supplier_id : null,
         safeEntryType === "debt_payment" ? Number(debt_id) : null,
         safeEntryType === "debt_payment" && installment_id ? Number(installment_id) : null,
+        cashOutClientUuid,
+        cashOutOfflineRef,
       ],
     );
 
@@ -13157,6 +13259,24 @@ app.post("/cash/in", authMiddleware, async (req, res) => {
       }
     }
 
+    // 🔐 Unified Idempotency check for cash_in
+    const cashInClientUuid = extractClientUuid(req);
+    const cashInOfflineRef = req.body.offline_ref ? String(req.body.offline_ref).slice(0, 64) : null;
+    if (cashInClientUuid) {
+      const dupCashIn = await pool.query(
+        `SELECT id, customer_id FROM cash_in WHERE client_uuid = $1 LIMIT 1`,
+        [cashInClientUuid],
+      );
+      if (dupCashIn.rows.length > 0) {
+        return res.status(200).json({
+          success: true,
+          deduplicated: true,
+          cash_in_id: dupCashIn.rows[0].id,
+          customer_id: dupCashIn.rows[0].customer_id,
+        });
+      }
+    }
+
     const result = await pool.query(
       `
   INSERT INTO cash_in
@@ -13170,7 +13290,9 @@ app.post("/cash/in", authMiddleware, async (req, res) => {
     amount,
     paid_amount,
     remaining_amount,
-    notes
+    notes,
+    client_uuid,
+    offline_ref
   )
   VALUES
   (
@@ -13183,7 +13305,9 @@ app.post("/cash/in", authMiddleware, async (req, res) => {
     $7::numeric,
     $8::numeric,
     $9::numeric,
-    $10::text
+    $10::text,
+    $11::uuid,
+    $12::varchar
   )
   RETURNING id
   `,
@@ -13198,6 +13322,8 @@ app.post("/cash/in", authMiddleware, async (req, res) => {
         Number(amount), // 8
         Number(branch_id) === 1 && remaining_amount !== undefined ? Number(remaining_amount) : 0, // 9
         notes || null, // 10
+        cashInClientUuid, // 11
+        cashInOfflineRef, // 12
       ],
     );
 
