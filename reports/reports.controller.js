@@ -3034,6 +3034,26 @@ async function getTimelineAnalytics({
    🏭 تقرير تحليلات وتفاصيل المصانع الشاملة
    عرض الإحصائيات الكاملة، الأرباح، العدادات، المخزون، والشارات
 ================================ */
+// ⚡ Short-TTL in-memory caches for high-speed Manufacturer Analytics & Timeline
+const _mfgAnalyticsCache = new Map();
+const _mfgTimelineCache = new Map();
+let _sysChampCache = { value: null, expiresAt: 0 };
+
+function _getCachedMap(cache, key) {
+  const hit = cache.get(key);
+  if (hit && hit.expiresAt > Date.now()) return hit.data;
+  if (hit) cache.delete(key);
+  return null;
+}
+
+function _setCachedMap(cache, key, data, ttlMs = 20000, maxSize = 60) {
+  if (cache.size >= maxSize) {
+    const oldestKey = cache.keys().next().value;
+    cache.delete(oldestKey);
+  }
+  cache.set(key, { data, expiresAt: Date.now() + ttlMs });
+}
+
 exports.getManufacturerAnalytics = async (req, res) => {
   try {
     await ensureInvoiceItemsCostPriceColumn();
@@ -3052,6 +3072,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
       chart_date_from,
       chart_date_to,
       only_timeline,
+      skip_timeline,
       apply_distribution,
       sort_by = "name",
       sort_order,
@@ -3063,11 +3084,20 @@ exports.getManufacturerAnalytics = async (req, res) => {
     const normalizedManufacturer = String(manufacturer || "").trim().toLowerCase();
     const isApplyDistribution = apply_distribution === 'true';
     const isIncludeDebts = include_debts === 'true' || include_debts === true;
+    const isSkipTimeline = skip_timeline === 'true';
     const clearanceMode = normalizeClearanceMode(clearance_mode);
     const clearanceFilterSql = getClearanceConditionSql("iis", clearanceMode);
 
-    // إذا كان المطلوب هو تحديث الرسم البياني الزمني فقط (فائق السرعة ~25ms ومستقل 100%)
+    // إذا كان المطلوب هو تحديث الرسم البياني الزمني فقط (فائق السرعة ومستقل 100%)
     if (only_timeline === 'true') {
+      const tlCacheKey = JSON.stringify({
+        normalizedManufacturer, chart_invoice_type, invoice_type,
+        chart_date_from, chart_date_to, date_from, date_to,
+        timeline_interval, isApplyDistribution, isIncludeDebts, clearanceMode,
+      });
+      const cachedTl = _getCachedMap(_mfgTimelineCache, tlCacheKey);
+      if (cachedTl) return res.json({ timeline: cachedTl });
+
       const filledTimeline = await getTimelineAnalytics({
         normalizedManufacturer,
         chart_invoice_type,
@@ -3081,10 +3111,26 @@ exports.getManufacturerAnalytics = async (req, res) => {
         includeDebts: isIncludeDebts,
         clearanceMode,
       });
+      _setCachedMap(_mfgTimelineCache, tlCacheKey, filledTimeline, 20000);
       return res.json({ timeline: filledTimeline });
     }
 
-    // 1. Fetch products (either belonging to a specific manufacturer, or ALL if omitted/'all')
+    // ⚡ Check full response cache (instant <2ms on pagination/sort/tab switches)
+    const fullCacheKey = JSON.stringify({
+      normalizedManufacturer, branch_id, invoice_type, date_from, date_to,
+      search: String(search || "").trim(), page: Number(page), limit: Number(limit),
+      sort_by, sort_order, stock_filter, isApplyDistribution, clearanceMode,
+      isSkipTimeline,
+      ...(isSkipTimeline ? {} : { chart_invoice_type, timeline_interval, chart_date_from, chart_date_to, isIncludeDebts }),
+    });
+    const cachedFull = _getCachedMap(_mfgAnalyticsCache, fullCacheKey);
+    if (cachedFull) {
+      return res.json(cachedFull);
+    }
+
+    // 1. Build all independent queries and run them in PARALLEL (Promise.all) instead of sequentially!
+    const hasSpecificMfg = Boolean(normalizedManufacturer && normalizedManufacturer !== "all");
+
     let productsQuery = `
       SELECT
         p.id,
@@ -3103,63 +3149,25 @@ exports.getManufacturerAnalytics = async (req, res) => {
       FROM products p
       WHERE (p.is_active IS NOT FALSE OR EXISTS (SELECT 1 FROM stock s WHERE s.product_id = p.id AND s.quantity != 0))
     `;
-    let queryParams = [];
-
-    if (normalizedManufacturer && normalizedManufacturer !== "all") {
+    const queryParams = [];
+    if (hasSpecificMfg) {
       productsQuery += ` AND LOWER(TRIM(p.manufacturer)) = LOWER(TRIM($1))`;
       queryParams.push(normalizedManufacturer);
     }
-
     productsQuery += ` ORDER BY p.name ASC`;
-
-    const productsRes = await pool.query(productsQuery, queryParams);
-
-    if (productsRes.rows.length === 0) {
-      return res.json({
-        summary: {
-          manufacturer: manufacturer,
-          total_products_count: 0,
-          total_acquired_qty: 0,
-          total_acquired_cost: 0,
-          total_sold_qty: 0,
-          total_sales_amount: 0,
-          total_cost_of_goods_sold: 0,
-          total_net_profit: 0,
-          profit_margin_percent: 0,
-          total_clearance_sold_qty: 0,
-          total_clearance_sales_amount: 0,
-          current_stock_qty: 0,
-          current_stock_valuation_cost: 0,
-          sell_through_percent: 0,
-          remaining_stock_percent: 0,
-          is_date_filtered: Boolean(date_from || date_to),
-        },
-        champions: {},
-        products: [],
-        pagination: { page: 1, limit: Number(limit), total_pages: 0, total_items: 0 }
-      });
-    }
-
-    const productIds = productsRes.rows.map(p => p.id);
 
     let stockWhere = "WHERE 1=1";
     const stockValues = [];
     let stockIdx = 1;
-
-    if (normalizedManufacturer && normalizedManufacturer !== "all") {
+    if (hasSpecificMfg) {
       stockWhere += ` AND s.product_id IN (SELECT id FROM products WHERE LOWER(TRIM(manufacturer)) = LOWER(TRIM($${stockIdx++})))`;
       stockValues.push(normalizedManufacturer);
-    } else {
-      stockWhere += ` AND s.product_id IN (SELECT id FROM products)`;
     }
-
     if (branch_id) {
       stockWhere += ` AND s.warehouse_id = $${stockIdx++}`;
       stockValues.push(Number(branch_id));
     }
-
-    const stockRes = await pool.query(
-      `
+    const stockQuery = `
       SELECT
         s.product_id,
         COALESCE(SUM(s.quantity), 0) AS current_stock,
@@ -3168,25 +3176,13 @@ exports.getManufacturerAnalytics = async (req, res) => {
       FROM stock s
       ${stockWhere}
       GROUP BY s.product_id
-      `,
-      stockValues
-    );
+    `;
 
-    const stockMap = {};
-    for (const row of stockRes.rows) {
-      stockMap[row.product_id] = {
-        total: Number(row.current_stock || 0),
-        retail: Number(row.retail_stock || 0),
-        wholesale: Number(row.wholesale_stock || 0)
-      };
-    }
-
-    // 3. Fetch sales & profit per product from invoice_items + invoices
+    // 3. Sales & profit per product from invoice_items + invoices
     const salesValues = [];
     let idx = 1;
-
     let manufacturerCondition = "WHERE (p.is_active IS NOT FALSE OR EXISTS (SELECT 1 FROM stock s WHERE s.product_id = p.id AND s.quantity != 0))";
-    if (normalizedManufacturer && normalizedManufacturer !== "all") {
+    if (hasSpecificMfg) {
       manufacturerCondition += ` AND LOWER(TRIM(p.manufacturer)) = LOWER(TRIM($${idx++}))`;
       salesValues.push(normalizedManufacturer);
     }
@@ -3195,7 +3191,6 @@ exports.getManufacturerAnalytics = async (req, res) => {
       "i.movement_type = 'sale'",
       "i.is_void IS NOT TRUE"
     ];
-
     if (branch_id) {
       invoiceConditions.push(`i.branch_id = $${idx++}`);
       salesValues.push(Number(branch_id));
@@ -3212,6 +3207,43 @@ exports.getManufacturerAnalytics = async (req, res) => {
       invoiceConditions.push(`COALESCE(i.invoice_date::date, i.created_at::date) <= $${idx++}::date`);
       salesValues.push(date_to);
     }
+
+    // 4. Purchases query
+    let purchaseWhere = `
+      WHERE i.movement_type = 'purchase'
+        AND i.is_void IS NOT TRUE
+        AND COALESCE(ii.is_return, false) IS NOT TRUE
+    `;
+    const purchaseValues = [];
+    let purchaseIdx = 1;
+    if (branch_id) {
+      purchaseWhere += ` AND i.branch_id = $${purchaseIdx++}`;
+      purchaseValues.push(Number(branch_id));
+    }
+    if (hasSpecificMfg) {
+      purchaseWhere += ` AND ii.product_id IN (SELECT id FROM products WHERE LOWER(TRIM(manufacturer)) = LOWER(TRIM($${purchaseIdx++})))`;
+      purchaseValues.push(normalizedManufacturer);
+    }
+    const purchaseQuery = `
+      SELECT
+        ii.product_id,
+        SUM(COALESCE(ii.quantity, 0)) AS purchased_qty,
+        SUM(CASE WHEN i.branch_id = 1 THEN COALESCE(ii.quantity, 0) ELSE 0 END) AS retail_purchased,
+        SUM(CASE WHEN i.branch_id = 2 THEN COALESCE(ii.quantity, 0) ELSE 0 END) AS wholesale_purchased
+      FROM invoice_items ii
+      JOIN invoices i ON i.id = ii.invoice_id
+      ${purchaseWhere}
+      GROUP BY ii.product_id
+    `;
+
+    // 4.5 Variants query
+    let variantsWhere = "WHERE 1=1";
+    const variantsValues = [];
+    if (hasSpecificMfg) {
+      variantsWhere += ` AND product_id IN (SELECT id FROM products WHERE LOWER(TRIM(manufacturer)) = LOWER(TRIM($1)))`;
+      variantsValues.push(normalizedManufacturer);
+    }
+    const variantsQuery = `SELECT product_id, purchase_price, retail_purchase_price FROM product_variants ${variantsWhere}`;
 
     const salesQuery = `
       WITH selected_products AS (
@@ -3334,7 +3366,95 @@ exports.getManufacturerAnalytics = async (req, res) => {
       GROUP BY iis.product_id
     `;
     
-    const salesRes = await pool.query(salesQuery, salesValues);
+    // ⚡ Execute ALL independent queries simultaneously via Promise.all!
+    const sysChampPromise =
+      _sysChampCache.expiresAt > Date.now()
+        ? Promise.resolve({ cached: true, id: _sysChampCache.value })
+        : pool
+            .query(
+              `SELECT ii.product_id, SUM(CASE WHEN COALESCE(ii.is_return, false) THEN -ii.quantity ELSE ii.quantity END) AS total_sold
+               FROM invoice_items ii
+               JOIN invoices i ON i.id = ii.invoice_id
+               WHERE i.movement_type = 'sale' AND i.is_void IS NOT TRUE
+               GROUP BY ii.product_id
+               ORDER BY total_sold DESC
+               LIMIT 1`,
+            )
+            .then((r) => {
+              const id = r.rows.length > 0 ? Number(r.rows[0].product_id) : null;
+              _sysChampCache = { value: id, expiresAt: Date.now() + 5 * 60 * 1000 };
+              return { cached: false, id };
+            });
+
+    const timelinePromise = isSkipTimeline
+      ? Promise.resolve([])
+      : getTimelineAnalytics({
+          normalizedManufacturer,
+          chart_invoice_type,
+          invoice_type,
+          chart_date_from,
+          chart_date_to,
+          date_from,
+          date_to,
+          timeline_interval,
+          isApplyDistribution,
+          includeDebts: isIncludeDebts,
+          clearanceMode,
+        });
+
+    const [
+      productsRes,
+      stockRes,
+      salesRes,
+      filledTimeline,
+      purchaseRes,
+      variantsRes,
+      sysChampResult,
+    ] = await Promise.all([
+      pool.query(productsQuery, queryParams),
+      pool.query(stockQuery, stockValues),
+      pool.query(salesQuery, salesValues),
+      timelinePromise,
+      pool.query(purchaseQuery, purchaseValues),
+      pool.query(variantsQuery, variantsValues),
+      sysChampPromise,
+    ]);
+
+    if (productsRes.rows.length === 0) {
+      return res.json({
+        summary: {
+          manufacturer: manufacturer,
+          total_products_count: 0,
+          total_acquired_qty: 0,
+          total_acquired_cost: 0,
+          total_sold_qty: 0,
+          total_sales_amount: 0,
+          total_cost_of_goods_sold: 0,
+          total_net_profit: 0,
+          profit_margin_percent: 0,
+          total_clearance_sold_qty: 0,
+          total_clearance_sales_amount: 0,
+          current_stock_qty: 0,
+          current_stock_valuation_cost: 0,
+          sell_through_percent: 0,
+          remaining_stock_percent: 0,
+          is_date_filtered: Boolean(date_from || date_to),
+        },
+        champions: {},
+        products: [],
+        timeline: filledTimeline,
+        pagination: { page: 1, limit: Number(limit), total_pages: 0, total_items: 0 },
+      });
+    }
+
+    const stockMap = {};
+    for (const row of stockRes.rows) {
+      stockMap[row.product_id] = {
+        total: Number(row.current_stock || 0),
+        retail: Number(row.retail_stock || 0),
+        wholesale: Number(row.wholesale_stock || 0),
+      };
+    }
 
     const salesMap = {};
     for (const row of salesRes.rows) {
@@ -3354,83 +3474,15 @@ exports.getManufacturerAnalytics = async (req, res) => {
       };
     }
 
-
-    // 3.5 Build timeline data for charts (using dedicated chart dates if provided)
-    const filledTimeline = await getTimelineAnalytics({
-      normalizedManufacturer,
-      chart_invoice_type,
-      invoice_type,
-      chart_date_from,
-      chart_date_to,
-      date_from,
-      date_to,
-      timeline_interval,
-      isApplyDistribution,
-      includeDebts: isIncludeDebts,
-      clearanceMode,
-    });
-
-    // 4. Fetch total purchases/inbound per product
-    let purchaseWhere = `
-      WHERE i.movement_type = 'purchase'
-        AND i.is_void IS NOT TRUE
-        AND COALESCE(ii.is_return, false) IS NOT TRUE
-    `;
-    const purchaseValues = [];
-    let purchaseIdx = 1;
-
-    if (branch_id) {
-      purchaseWhere += ` AND i.branch_id = $${purchaseIdx++}`;
-      purchaseValues.push(Number(branch_id));
-    }
-
-    if (normalizedManufacturer && normalizedManufacturer !== "all") {
-      purchaseWhere += ` AND ii.product_id IN (SELECT id FROM products WHERE LOWER(TRIM(manufacturer)) = LOWER(TRIM($${purchaseIdx++})))`;
-      purchaseValues.push(normalizedManufacturer);
-    } else {
-      purchaseWhere += ` AND ii.product_id IN (SELECT id FROM products)`;
-    }
-
-    const purchaseRes = await pool.query(
-      `
-      SELECT
-        ii.product_id,
-        SUM(COALESCE(ii.quantity, 0)) AS purchased_qty,
-        SUM(CASE WHEN i.branch_id = 1 THEN COALESCE(ii.quantity, 0) ELSE 0 END) AS retail_purchased,
-        SUM(CASE WHEN i.branch_id = 2 THEN COALESCE(ii.quantity, 0) ELSE 0 END) AS wholesale_purchased
-      FROM invoice_items ii
-      JOIN invoices i ON i.id = ii.invoice_id
-      ${purchaseWhere}
-      GROUP BY ii.product_id
-      `,
-      purchaseValues
-    );
-
     const purchaseMap = {};
     for (const row of purchaseRes.rows) {
       purchaseMap[row.product_id] = {
         total: Number(row.purchased_qty || 0),
         retail: Number(row.retail_purchased || 0),
-        wholesale: Number(row.wholesale_purchased || 0)
+        wholesale: Number(row.wholesale_purchased || 0),
       };
     }
 
-    // 4.5 Fetch product variants purchase prices for fallback
-    let variantsWhere = "WHERE 1=1";
-    const variantsValues = [];
-    let variantsIdx = 1;
-
-    if (normalizedManufacturer && normalizedManufacturer !== "all") {
-      variantsWhere += ` AND product_id IN (SELECT id FROM products WHERE LOWER(TRIM(manufacturer)) = LOWER(TRIM($${variantsIdx++})))`;
-      variantsValues.push(normalizedManufacturer);
-    } else {
-      variantsWhere += ` AND product_id IN (SELECT id FROM products)`;
-    }
-
-    const variantsRes = await pool.query(
-      `SELECT product_id, purchase_price, retail_purchase_price FROM product_variants ${variantsWhere}`,
-      variantsValues
-    );
     const variantCostMap = {};
     for (const v of variantsRes.rows) {
       const vRetailCost = Number(v.retail_purchase_price || 0);
@@ -3444,19 +3496,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
       }
     }
 
-    // 5. System Champion (Top sold product across all system)
-    const sysChampRes = await pool.query(
-      `
-      SELECT ii.product_id, SUM(CASE WHEN COALESCE(ii.is_return, false) THEN -ii.quantity ELSE ii.quantity END) AS total_sold
-      FROM invoice_items ii
-      JOIN invoices i ON i.id = ii.invoice_id
-      WHERE i.movement_type = 'sale' AND i.is_void IS NOT TRUE
-      GROUP BY ii.product_id
-      ORDER BY total_sold DESC
-      LIMIT 1
-      `
-    );
-    const systemChampionId = sysChampRes.rows.length > 0 ? Number(sysChampRes.rows[0].product_id) : null;
+    const systemChampionId = sysChampResult.id;
 
     // 6. Aggregate & Build rows per product
     let totalAcquiredQty = 0;
@@ -3749,7 +3789,7 @@ exports.getManufacturerAnalytics = async (req, res) => {
     const totalPages = Math.ceil(totalItems / pageSize);
     const paginatedProducts = allProductRows.slice((currentPage - 1) * pageSize, currentPage * pageSize);
 
-    res.json({
+    const responsePayload = {
       summary: {
         manufacturer: manufacturer,
         total_products_count: allProductRows.length,
@@ -3787,7 +3827,9 @@ exports.getManufacturerAnalytics = async (req, res) => {
         total_pages: totalPages,
         total_items: totalItems,
       },
-    });
+    };
+    _setCachedMap(_mfgAnalyticsCache, fullCacheKey, responsePayload, 20000);
+    res.json(responsePayload);
   } catch (err) {
     console.error("MANUFACTURER ANALYTICS ERROR:", err);
     res.status(500).json({ error: "Server error", details: err.message });
