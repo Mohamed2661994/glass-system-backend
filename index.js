@@ -1675,6 +1675,15 @@ function extractClientUuid(req) {
 app.use("/api/offline-sync", authMiddleware, offlineSyncRoutes);
 app.use("/offline-sync", authMiddleware, offlineSyncRoutes);
 
+const clearanceService = require("./clearance/clearance.service");
+const { createClearanceRouter } = require("./clearance/clearance.routes");
+const clearanceRouter = createClearanceRouter({ authMiddleware });
+app.use("/api/clearance", clearanceRouter);
+app.use("/clearance", clearanceRouter);
+clearanceService.ensureClearanceOffersSchema(pool).catch((e) => {
+  console.error("❌ clearance schema init error:", e.message);
+});
+
 const productsRoutes = require("./modules/products/products.routes");
 
 //app.use("/products", productsRoutes);
@@ -3061,7 +3070,7 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
 
   for (const item of normalizedItems) {
     itemValues.push(
-      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
+      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
     );
     itemParams.push(
       invoiceId,
@@ -3076,12 +3085,16 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
       Boolean(item.itemIsReturn),
       item.costPrice,
       Boolean(item.isClearance),
+      item.clearance_offer_id || null,
+      item.clearance_original_price ?? null,
+      Number(item.clearance_commission || 0),
+      Boolean(item.clearance_no_return),
     );
   }
 
   await client.query(
     `INSERT INTO invoice_items
-      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance)
+      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return)
      VALUES ${itemValues.join(",")}`,
     itemParams,
   );
@@ -5514,6 +5527,15 @@ app.post("/invoices", authMiddleware, async (req, res) => {
       throw new Error("تم منع إنشاء فاتورة مكررة");
     }
 
+    const clearanceCheck = await clearanceService.validateAndEnrichClearanceItems(client, {
+      branchId: branch_id,
+      movementType: movement_type,
+      items: normalizedItems,
+      paidAmount: paid_amount,
+      finalTotal: total,
+      isAdmin: req.user?.role === "admin",
+    });
+
     /* ================== إنشاء الفاتورة ================== */
     const invoiceRes = await client.query(
       `
@@ -5630,6 +5652,15 @@ VALUES
       warehouseId,
       operations: stockOps,
     });
+
+    if (movement_type === "sale" && clearanceCheck?.matchedOfferProductIds?.length) {
+      await clearanceService.autoDisableDepletedClearanceOffers(
+        client,
+        warehouseId,
+        clearanceCheck.matchedOfferProductIds,
+        req.app.get("io"),
+      );
+    }
 
     // 🚀 Batch INSERT for stock_movements
     if (stockMovementsToInsert.length > 0) {
@@ -5865,7 +5896,7 @@ VALUES
     console.error("INVOICE SAVE ERROR:", err); // 👈 مهم
     await client.query("ROLLBACK");
     console.error(err);
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
   } finally {
     client.release();
   }
@@ -6010,6 +6041,15 @@ app.post("/invoices/retail", async (req, res) => {
     const supplierId = supplierResolution.id;
     const resolvedSupplierName = supplierResolution.name;
 
+    const retailClearanceCheck = await clearanceService.validateAndEnrichClearanceItems(client, {
+      branchId: retailBranchId,
+      movementType: movement_type,
+      items: normalizedItems,
+      paidAmount: paid_amount,
+      finalTotal: final_total,
+      isAdmin: req.user?.role === "admin",
+    });
+
     /* ================== إنشاء الفاتورة ================== */
     const invoiceRes = await client.query(
       `
@@ -6123,6 +6163,15 @@ app.post("/invoices/retail", async (req, res) => {
       warehouseId,
       operations: stockOps,
     });
+
+    if (movement_type === "sale" && retailClearanceCheck?.matchedOfferProductIds?.length) {
+      await clearanceService.autoDisableDepletedClearanceOffers(
+        client,
+        warehouseId,
+        retailClearanceCheck.matchedOfferProductIds,
+        req.app.get("io"),
+      );
+    }
 
     // 🚀 Batch INSERT for stock_movements
     if (retailStockMovementsToInsert.length > 0) {
@@ -6282,7 +6331,7 @@ app.post("/invoices/retail", async (req, res) => {
   } catch (err) {
     await client.query("ROLLBACK");
     console.error(err);
-    res.status(500).json({ error: err.message });
+    res.status(err.statusCode || 500).json({ error: err.message, code: err.code });
   } finally {
     client.release();
   }
@@ -7220,6 +7269,9 @@ app.get("/invoices/:id/edit", async (req, res) => {
           COALESCE(ii.variant_id, 0) AS variant_id,
           ii.is_return,
           COALESCE(ii.is_clearance, false) AS is_clearance,
+          ii.clearance_offer_id,
+          ii.clearance_original_price,
+          COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
           p.manufacturer,
           CASE WHEN (SELECT is_admin FROM viewer) THEN ii.cost_price ELSE NULL END AS cost_price
         FROM invoice_items ii
@@ -7244,6 +7296,9 @@ app.get("/invoices/:id/edit", async (req, res) => {
               'variant_id', il.variant_id,
               'is_return', il.is_return,
               'is_clearance', il.is_clearance,
+              'clearance_offer_id', il.clearance_offer_id,
+              'clearance_original_price', il.clearance_original_price,
+              'clearance_no_return', il.clearance_no_return,
               'manufacturer', il.manufacturer,
               'cost_price', il.cost_price
             )
@@ -7371,7 +7426,11 @@ app.get("/invoices/:id", async (req, res) => {
           ii.discount,
           ii.total,
           COALESCE(ii.variant_id, 0) AS variant_id,
+          COALESCE(ii.is_return, false) AS is_return,
           COALESCE(ii.is_clearance, false) AS is_clearance,
+          ii.clearance_offer_id,
+          ii.clearance_original_price,
+          COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
           p.manufacturer
         FROM invoice_items ii
         LEFT JOIN products p ON p.id = ii.product_id
@@ -7396,7 +7455,11 @@ app.get("/invoices/:id", async (req, res) => {
               'discount', il.discount,
               'total', il.total,
               'variant_id', il.variant_id,
+              'is_return', il.is_return,
               'is_clearance', il.is_clearance,
+              'clearance_offer_id', il.clearance_offer_id,
+              'clearance_original_price', il.clearance_original_price,
+              'clearance_no_return', il.clearance_no_return,
               'manufacturer', il.manufacturer
             )
             ORDER BY il._line_id
