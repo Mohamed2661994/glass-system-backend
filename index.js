@@ -1684,6 +1684,19 @@ clearanceService.ensureClearanceOffersSchema(pool).catch((e) => {
   console.error("❌ clearance schema init error:", e.message);
 });
 
+if (process.env.GLASS_LOCAL_MIRROR === "1") {
+  app.post("/__mirror/invalidate-cache", (_req, res) => {
+    try {
+      invalidateProductsCache();
+      invalidateProductStockCache();
+      if (typeof prewarmProductsCache === "function") prewarmProductsCache();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+}
+
 const productsRoutes = require("./modules/products/products.routes");
 
 //app.use("/products", productsRoutes);
