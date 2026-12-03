@@ -7462,10 +7462,13 @@ app.get("/invoices/:id/edit", async (req, res) => {
           ii.clearance_offer_id,
           ii.clearance_original_price,
           COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
+          co.offer_type AS clearance_offer_type,
+          NULLIF((co.bundle_config->>'trigger_product_id'), '')::int AS clearance_trigger_product_id,
           p.manufacturer,
           CASE WHEN (SELECT is_admin FROM viewer) THEN ii.cost_price ELSE NULL END AS cost_price
         FROM invoice_items ii
         LEFT JOIN products p ON p.id = ii.product_id
+        LEFT JOIN product_clearance_offers co ON co.id = ii.clearance_offer_id
         WHERE ii.invoice_id = $1
         ORDER BY ii.id
       )
@@ -7489,6 +7492,8 @@ app.get("/invoices/:id/edit", async (req, res) => {
               'clearance_offer_id', il.clearance_offer_id,
               'clearance_original_price', il.clearance_original_price,
               'clearance_no_return', il.clearance_no_return,
+              'clearance_offer_type', il.clearance_offer_type,
+              'clearance_trigger_product_id', il.clearance_trigger_product_id,
               'manufacturer', il.manufacturer,
               'cost_price', il.cost_price
             )
@@ -7621,9 +7626,12 @@ app.get("/invoices/:id", async (req, res) => {
           ii.clearance_offer_id,
           ii.clearance_original_price,
           COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
+          co.offer_type AS clearance_offer_type,
+          NULLIF((co.bundle_config->>'trigger_product_id'), '')::int AS clearance_trigger_product_id,
           p.manufacturer
         FROM invoice_items ii
         LEFT JOIN products p ON p.id = ii.product_id
+        LEFT JOIN product_clearance_offers co ON co.id = ii.clearance_offer_id
         WHERE ii.invoice_id = $1
         ORDER BY ii.id
       )
@@ -7650,6 +7658,8 @@ app.get("/invoices/:id", async (req, res) => {
               'clearance_offer_id', il.clearance_offer_id,
               'clearance_original_price', il.clearance_original_price,
               'clearance_no_return', il.clearance_no_return,
+              'clearance_offer_type', il.clearance_offer_type,
+              'clearance_trigger_product_id', il.clearance_trigger_product_id,
               'manufacturer', il.manufacturer
             )
             ORDER BY il._line_id
