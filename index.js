@@ -3266,6 +3266,81 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
   );
 }
 
+let invoiceExtrasSchemaReadyPromise = null;
+async function ensureInvoiceExtrasSchema(db = pool) {
+  if (!invoiceExtrasSchemaReadyPromise) {
+    invoiceExtrasSchemaReadyPromise = (async () => {
+      await db.query(`
+        CREATE TABLE IF NOT EXISTS invoice_extras (
+          id SERIAL PRIMARY KEY,
+          invoice_id INTEGER NOT NULL REFERENCES invoices(id) ON DELETE CASCADE,
+          description VARCHAR(255) NOT NULL,
+          quantity NUMERIC(12, 2) NOT NULL DEFAULT 1,
+          price NUMERIC(12, 2) NOT NULL DEFAULT 0,
+          total NUMERIC(12, 2) NOT NULL DEFAULT 0,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
+      `);
+      await db.query(`
+        CREATE INDEX IF NOT EXISTS idx_invoice_extras_invoice_id
+          ON invoice_extras (invoice_id);
+      `);
+    })().catch((err) => {
+      invoiceExtrasSchemaReadyPromise = null;
+      throw err;
+    });
+  }
+  return invoiceExtrasSchemaReadyPromise;
+}
+
+function normalizeInvoiceExtrasForStorage(rawExtras) {
+  if (!Array.isArray(rawExtras) || rawExtras.length === 0) {
+    return { extras: [], extrasTotal: 0 };
+  }
+  const extras = [];
+  let extrasTotal = 0;
+  for (const row of rawExtras) {
+    const description = String(row?.description ?? row?.name ?? "").trim();
+    const quantity = Number(row?.quantity ?? 1);
+    const price = Number(row?.price ?? 0);
+    if (!description && (!Number.isFinite(price) || price === 0)) continue;
+    if (!description) {
+      throw Object.assign(new Error("يرجى كتابة وصف لبند الإضافات"), {
+        statusCode: 400,
+      });
+    }
+    const safeQty = Number.isFinite(quantity) && quantity > 0 ? Math.round(quantity * 100) / 100 : 1;
+    const safePrice = Number.isFinite(price) ? Math.round(price * 100) / 100 : 0;
+    const lineTotal = Math.round(safeQty * safePrice * 100) / 100;
+    extras.push({
+      description: description.slice(0, 255),
+      quantity: safeQty,
+      price: safePrice,
+      total: lineTotal,
+    });
+    extrasTotal = Math.round((extrasTotal + lineTotal) * 100) / 100;
+  }
+  return { extras, extrasTotal };
+}
+
+async function replaceInvoiceExtrasBatch(client, invoiceId, normalizedExtras) {
+  await client.query(`DELETE FROM invoice_extras WHERE invoice_id = $1`, [invoiceId]);
+  if (!normalizedExtras || normalizedExtras.length === 0) return;
+
+  const vals = [];
+  const params = [];
+  let idx = 1;
+  for (const ex of normalizedExtras) {
+    vals.push(`($${idx++},$${idx++},$${idx++},$${idx++},$${idx++})`);
+    params.push(invoiceId, ex.description, ex.quantity, ex.price, ex.total);
+  }
+  await client.query(
+    `INSERT INTO invoice_extras (invoice_id, description, quantity, price, total)
+     VALUES ${vals.join(",")}`,
+    params,
+  );
+}
+
 function buildInvoiceItemStructureSnapshot(item) {
   return {
     product_id: Number(item?.product_id || 0),
@@ -5838,10 +5913,12 @@ VALUES
     }
 
     // Execute all stock changes in 1 single atomic multi-row query
-    await batchApplyStockChanges(client, {
-      warehouseId,
-      operations: stockOps,
-    });
+    if (stockOps.length > 0) {
+      await batchApplyStockChanges(client, {
+        warehouseId,
+        operations: stockOps,
+      });
+    }
 
     if (movement_type === "sale" && clearanceCheck?.matchedOfferProductIds?.length) {
       await clearanceService.autoDisableDepletedClearanceOffers(
@@ -6103,12 +6180,13 @@ app.post("/invoices/retail", async (req, res) => {
       customer_name,
       customer_phone,
 
-      total_before_discount,
+      total_before_discount = 0,
       items_discount = 0,
       extra_discount = 0,
-      final_total,
+      final_total = 0,
 
-      items,
+      items = [],
+      extras: rawExtras = [],
       paid_amount = 0,
       previous_balance = 0,
       apply_items_discount = false,
@@ -6126,10 +6204,14 @@ app.post("/invoices/retail", async (req, res) => {
       force_journal_post_when_unpaid = false,
     } = req.body;
 
+    await ensureInvoiceExtrasSchema(pool);
+    const { extras: normalizedExtras, extrasTotal } =
+      normalizeInvoiceExtrasForStorage(rawExtras);
+    const safeItems = Array.isArray(items) ? items : [];
+
     if (
       !movement_type ||
-      !items ||
-      !items.length ||
+      (safeItems.length === 0 && normalizedExtras.length === 0) ||
       final_total === undefined
     ) {
       return res.status(400).json({ error: "بيانات ناقصة" });
@@ -6160,8 +6242,11 @@ app.post("/invoices/retail", async (req, res) => {
       }
     }
 
+    const invoiceGrandTotal =
+      Math.round((Number(final_total) + extrasTotal) * 100) / 100;
+
     const totalWithPrevious =
-      Math.round((Number(final_total) + Number(previous_balance || 0)) * 100) /
+      Math.round((invoiceGrandTotal + Number(previous_balance || 0)) * 100) /
       100;
 
     const remaining_amount =
@@ -6181,9 +6266,10 @@ app.post("/invoices/retail", async (req, res) => {
            AND supplier_name IS NOT DISTINCT FROM $2
            AND movement_type = $3
            AND total = $4
-           AND paid_amount = $5
+           AND COALESCE(additional_amount, 0) = $5
+           AND paid_amount = $6
            AND created_at >= NOW() - INTERVAL '5 seconds'`,
-        [customer_name || null, supplier_name || null, movement_type, Number(final_total), Number(paid_amount || 0)],
+        [customer_name || null, supplier_name || null, movement_type, Number(final_total), extrasTotal, Number(paid_amount || 0)],
       ),
       (async () => {
         if (movement_type === "purchase") {
@@ -6200,7 +6286,9 @@ app.post("/invoices/retail", async (req, res) => {
         if (custRes.isNew) res.locals.emitCustomersUpdate = true;
         return custRes;
       })(),
-      normalizeInvoiceItemsForStorage(items, "retail", client),
+      safeItems.length > 0
+        ? normalizeInvoiceItemsForStorage(safeItems, "retail", client)
+        : Promise.resolve([]),
       (async () => {
         if (movement_type !== "purchase" || (!supplier_name && !bodySupplierId)) {
           return { id: null, name: null };
@@ -6236,7 +6324,7 @@ app.post("/invoices/retail", async (req, res) => {
       movementType: movement_type,
       items: normalizedItems,
       paidAmount: paid_amount,
-      finalTotal: final_total,
+      finalTotal: invoiceGrandTotal,
       isAdmin: req.user?.role === "admin",
     });
 
@@ -6252,6 +6340,7 @@ app.post("/invoices/retail", async (req, res) => {
         customer_name,
         customer_phone,
         previous_balance,
+        additional_amount,
         subtotal,
         manual_discount,  
         discount_total,
@@ -6272,7 +6361,7 @@ app.post("/invoices/retail", async (req, res) => {
         offline_ref
       )
       VALUES
-      ($1,'retail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+      ($1,'retail',$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
       RETURNING id
       `,
       [
@@ -6283,7 +6372,8 @@ app.post("/invoices/retail", async (req, res) => {
         resolvedCustomerName,
         resolvedCustomerPhone,
         Number(previous_balance) || 0,
-        Number(total_before_discount),
+        extrasTotal,
+        Number(total_before_discount) || 0,
         Number(extra_discount || 0),
         Number(items_discount) + Number(extra_discount),
         Number(final_total),
@@ -6306,9 +6396,12 @@ app.post("/invoices/retail", async (req, res) => {
 
     const invoiceId = invoiceRes.rows[0].id;
 
-    /* ================== الأصناف + المخزن ================== */
-    // 🚀 Batch INSERT for invoice_items
+    /* ================== الأصناف + الإضافات + المخزن ================== */
+    // 🚀 Batch INSERT for invoice_items & invoice_extras
     await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
+    if (normalizedExtras.length > 0) {
+      await replaceInvoiceExtrasBatch(client, invoiceId, normalizedExtras);
+    }
 
     // 🚀 High-Performance Atomic Batch Stock Changes & Movements
     const stockOps = [];
@@ -6349,10 +6442,12 @@ app.post("/invoices/retail", async (req, res) => {
     }
 
     // Execute all stock changes in 1 single atomic multi-row query
-    await batchApplyStockChanges(client, {
-      warehouseId,
-      operations: stockOps,
-    });
+    if (stockOps.length > 0) {
+      await batchApplyStockChanges(client, {
+        warehouseId,
+        operations: stockOps,
+      });
+    }
 
     if (movement_type === "sale" && retailClearanceCheck?.matchedOfferProductIds?.length) {
       await clearanceService.autoDisableDepletedClearanceOffers(
@@ -6411,7 +6506,7 @@ app.post("/invoices/retail", async (req, res) => {
           invoiceId,
           customerId,
           resolvedCustomerName || "عميل نقدي",
-          Number(final_total),
+          invoiceGrandTotal,
           Number(paid_amount),
           remaining_amount,
           journalDescription,
@@ -6580,11 +6675,12 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       customer_name,
       customer_phone,
 
-      total_before_discount,
+      total_before_discount = 0,
       extra_discount = 0,
-      final_total,
+      final_total = 0,
 
-      items,
+      items = [],
+      extras: rawExtras = [],
       paid_amount = 0,
       previous_balance: bodyPrevBalance,
       apply_items_discount = false,
@@ -6601,7 +6697,12 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       cash_breakdown,
     } = req.body;
 
-    if (!items || !items.length || final_total === undefined) {
+    await ensureInvoiceExtrasSchema(pool);
+    const { extras: normalizedExtras, extrasTotal } =
+      normalizeInvoiceExtrasForStorage(rawExtras);
+    const safeItems = Array.isArray(items) ? items : [];
+
+    if ((safeItems.length === 0 && normalizedExtras.length === 0) || final_total === undefined) {
       throw new Error("بيانات غير مكتملة");
     }
 
@@ -6614,12 +6715,15 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
       client,
       invoiceId,
     );
-    const normalizedItems = await normalizeInvoiceItemsForStorage(
-      items,
-      "retail",
-      client,
-      existingClearanceKeys,
-    );
+    const normalizedItems =
+      safeItems.length > 0
+        ? await normalizeInvoiceItemsForStorage(
+            safeItems,
+            "retail",
+            client,
+            existingClearanceKeys,
+          )
+        : [];
     const itemsChanged = await invoiceItemsHaveStructuralChanges(
       invoiceId,
       normalizedItems,
@@ -6715,15 +6819,18 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
     }
 
     /* ================================
-   5️⃣ حسابات الفاتورة (موحّد مع الجملة)
+   5️⃣ حسابات الفاتورة + تحديث الإضافات (موحّد مع الجملة)
 ================================ */
-    const subtotal = Number(total_before_discount);
+    await replaceInvoiceExtrasBatch(client, invoiceId, normalizedExtras);
+
+    const subtotal = Number(total_before_discount) || 0;
     const manualDiscount = Number(extra_discount || 0);
     const discountTotal = manualDiscount;
     const total = Math.round(Number(final_total) * 100) / 100;
+    const invoiceGrandTotal = Math.round((total + extrasTotal) * 100) / 100;
 
     const totalWithPrevious =
-      Math.round((total + Number(prevBalance || 0)) * 100) / 100;
+      Math.round((invoiceGrandTotal + Number(prevBalance || 0)) * 100) / 100;
     const remaining_amount =
       Math.round((totalWithPrevious - Number(paid_amount || 0)) * 100) / 100;
 
@@ -6771,6 +6878,7 @@ SET
   customer_name = $1,
   customer_phone = $2,
   previous_balance = $3,
+  additional_amount = $23,
   subtotal = $4,
   manual_discount = $5,
   discount_total = $6,
@@ -6814,6 +6922,7 @@ RETURNING invoice_revision
         customerId,
         currentRevision + 1,
         cash_breakdown !== undefined ? (cash_breakdown ? JSON.stringify(cash_breakdown) : null) : null,
+        extrasTotal,
       ],
     );
 
@@ -7510,6 +7619,16 @@ app.get("/invoices/:id/edit", async (req, res) => {
       return res.status(404).json({ error: "Invoice not found" });
     }
 
+    await ensureInvoiceExtrasSchema(pool);
+    const extrasRes = await pool.query(
+      `SELECT id, description, quantity::float8 AS quantity, price::float8 AS price, total::float8 AS total
+       FROM invoice_extras
+       WHERE invoice_id = $1
+       ORDER BY id ASC`,
+      [invoiceId],
+    );
+    const extras = extrasRes.rows || [];
+
     const invoice = result.rows[0].invoice;
     const viewerIsAdmin = Boolean(result.rows[0].viewer_is_admin);
     const attachmentCount = Number(result.rows[0].attachment_count || 0);
@@ -7581,6 +7700,7 @@ app.get("/invoices/:id/edit", async (req, res) => {
       attachment_count: attachmentCount,
 
       items,
+      extras,
     });
   } catch (err) {
     console.error("GET /invoices/:id/edit ERROR:", err);
