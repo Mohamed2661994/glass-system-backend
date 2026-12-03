@@ -916,12 +916,52 @@ async function getClearanceLiquidationReport(pool, { branchId, from, to }) {
  */
 async function validateAndEnrichClearanceItems(
   client,
-  { branchId, movementType, items, paidAmount, finalTotal, isAdmin = false },
+  {
+    branchId,
+    movementType,
+    items,
+    paidAmount,
+    finalTotal,
+    isAdmin = false,
+    isEdit = false,
+    existingInvoiceItems = [],
+  },
 ) {
   if (movementType !== "sale" || !Array.isArray(items) || !items.length) {
     return { items, matchedOfferProductIds: [] };
   }
   await ensureClearanceOffersSchema(client);
+
+  // On edit, preserve previously saved clearance metadata on untouched historical lines
+  // (and on lines whose original offer may have since been deactivated).
+  const preservedIndexes = new Set();
+  if (isEdit) {
+    const existingPools = new Map();
+    for (const row of existingInvoiceItems || []) {
+      const key = `${Number(row.product_id || 0)}:${Number(row.variant_id || 0)}:${Boolean(row.is_return)}`;
+      if (!existingPools.has(key)) existingPools.set(key, []);
+      existingPools.get(key).push(row);
+    }
+
+    items.forEach((it, idx) => {
+      const key = `${Number(it.product_id || 0)}:${Number(it.variant_id || 0)}:${Boolean(it.itemIsReturn || it.is_return)}`;
+      const pool = existingPools.get(key);
+      const saved = pool && pool.length > 0 ? pool.shift() : null;
+
+      if (saved && saved.clearance_offer_id != null) {
+        it.isClearance = true;
+        it.clearance_offer_id = Number(saved.clearance_offer_id);
+        it.clearance_original_price =
+          saved.clearance_original_price != null ? round2(saved.clearance_original_price) : null;
+        it.clearance_commission = round2(saved.clearance_commission || 0);
+        it.clearance_no_return = Boolean(saved.clearance_no_return);
+      }
+
+      if (it._preserve_saved_price === true) {
+        preservedIndexes.add(idx);
+      }
+    });
+  }
 
   const bId = Number(branchId) === 2 ? 2 : 1;
   const productIds = [
@@ -960,7 +1000,10 @@ async function validateAndEnrichClearanceItems(
   let hasCashOnlyClearance = false;
   const matchedOfferProductIds = new Set();
 
-  for (const it of items) {
+  for (let idx = 0; idx < items.length; idx++) {
+    const it = items[idx];
+    if (preservedIndexes.has(idx)) continue;
+
     const pid = Number(it.product_id);
     const offer = offerByPid.get(pid);
     if (!offer) continue;
@@ -1012,7 +1055,7 @@ async function validateAndEnrichClearanceItems(
       hasCashOnlyClearance = true;
     }
 
-    const lineTotal = round2(it.total ?? linePrice * qty - lineDiscount);
+    const lineTotal = round2(it.total ?? it.itemTotal ?? linePrice * qty - lineDiscount * qty);
     it.isClearance = true;
     it.clearance_offer_id = Number(offer.id);
     it.clearance_original_price = round2(offer.original_price_snapshot);

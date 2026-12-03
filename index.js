@@ -6744,6 +6744,31 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
         : Number(previous_balance || 0);
 
     if (itemsChanged) {
+      let retailEditClearanceCheck = null;
+      if (movement_type === "sale" && normalizedItems.length > 0) {
+        const existingLinesRes = await client.query(
+          `SELECT product_id, COALESCE(variant_id, 0) AS variant_id, COALESCE(is_return, false) AS is_return,
+                  clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return
+           FROM invoice_items
+           WHERE invoice_id = $1
+           ORDER BY id ASC`,
+          [invoiceId],
+        );
+        const editRetailGrandTotal =
+          Math.round((Number(final_total) + extrasTotal) * 100) / 100;
+        retailEditClearanceCheck =
+          await clearanceService.validateAndEnrichClearanceItems(client, {
+            branchId: resolvedBranchId,
+            movementType: movement_type,
+            items: normalizedItems,
+            paidAmount: paid_amount,
+            finalTotal: editRetailGrandTotal,
+            isAdmin: currentUser.role === "admin",
+            isEdit: true,
+            existingInvoiceItems: existingLinesRes.rows,
+          });
+      }
+
       const stockOps = [];
       for (const entry of stockDeltas) {
         if (entry.delta > 0) {
@@ -6769,6 +6794,18 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
           warehouseId,
           operations: stockOps,
         });
+      }
+
+      if (
+        movement_type === "sale" &&
+        retailEditClearanceCheck?.matchedOfferProductIds?.length
+      ) {
+        await clearanceService.autoDisableDepletedClearanceOffers(
+          client,
+          warehouseId,
+          retailEditClearanceCheck.matchedOfferProductIds,
+          req.app.get("io"),
+        );
       }
 
       /* ================================
@@ -8076,6 +8113,43 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
       : [];
 
     if (itemsChanged) {
+      let wholesaleEditClearanceCheck = null;
+      if (movement_type === "sale" && normalizedItems.length > 0) {
+        const existingLinesRes = await client.query(
+          `SELECT product_id, COALESCE(variant_id, 0) AS variant_id, COALESCE(is_return, false) AS is_return,
+                  clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return
+           FROM invoice_items
+           WHERE invoice_id = $1
+           ORDER BY id ASC`,
+          [invoiceId],
+        );
+        let editSubtotal = 0;
+        let editItemsDiscount = 0;
+        for (const it of items) {
+          const sgn = it.is_return ? -1 : 1;
+          editSubtotal += sgn * Number(it.price || 0) * Number(it.quantity || 0);
+          editItemsDiscount +=
+            sgn * Number(it.discount || 0) * Number(it.quantity || 0);
+        }
+        const editExtraDisc = Number(manual_discount || 0);
+        const editDiscountTotal = apply_items_discount
+          ? editItemsDiscount + editExtraDisc
+          : editExtraDisc;
+        const editWholesaleTotal = editSubtotal - editDiscountTotal;
+
+        wholesaleEditClearanceCheck =
+          await clearanceService.validateAndEnrichClearanceItems(client, {
+            branchId: resolvedBranchId,
+            movementType: movement_type,
+            items: normalizedItems,
+            paidAmount: paid_amount,
+            finalTotal: editWholesaleTotal,
+            isAdmin: currentUser.role === "admin",
+            isEdit: true,
+            existingInvoiceItems: existingLinesRes.rows,
+          });
+      }
+
       const stockOps = [];
       for (const entry of stockDeltas) {
         if (entry.delta > 0) {
@@ -8101,6 +8175,18 @@ app.put("/invoices/:id", authMiddleware, async (req, res) => {
           warehouseId,
           operations: stockOps,
         });
+      }
+
+      if (
+        movement_type === "sale" &&
+        wholesaleEditClearanceCheck?.matchedOfferProductIds?.length
+      ) {
+        await clearanceService.autoDisableDepletedClearanceOffers(
+          client,
+          warehouseId,
+          wholesaleEditClearanceCheck.matchedOfferProductIds,
+          req.app.get("io"),
+        );
       }
 
       /* ================================
@@ -8419,7 +8505,7 @@ SET
         current_revision: err.currentRevision,
       });
     }
-    res.status(400).json({ error: err.message });
+    res.status(err.statusCode || 400).json({ error: err.message, code: err.code });
   } finally {
     client.release();
   }
