@@ -346,6 +346,50 @@ setTimeout(() => {
 }, 1000);
 
 // Health check endpoint (for Render / monitoring)
+// 🛡️ Non-blocking cached reader for Contabo HA & S1<->S2 Mirror Watchdog (port 5056)
+let cachedMirrorTelemetry = null;
+let cachedMirrorTelemetryAt = 0;
+function fetchHaMirrorTelemetry() {
+  if (cachedMirrorTelemetry && Date.now() - cachedMirrorTelemetryAt < 10000) {
+    return Promise.resolve(cachedMirrorTelemetry);
+  }
+  const url = process.env.HA_WATCHDOG_URL || "http://100.120.156.44:5056";
+  return new Promise((resolve) => {
+    try {
+      const httpMod = require("http");
+      const req = httpMod.get(url, { timeout: 800 }, (resp) => {
+        let body = "";
+        resp.on("data", (c) => {
+          if (body.length < 20000) body += c;
+        });
+        resp.on("end", () => {
+          try {
+            const parsed = JSON.parse(body);
+            cachedMirrorTelemetry = {
+              mode: parsed.mode || null,
+              inSync: Boolean(parsed.inSync),
+              s1Online: Boolean(parsed.s1Online),
+              s2Online: Boolean(parsed.s2Online),
+              mirrorAudit: parsed.mirrorAudit || null,
+            };
+            cachedMirrorTelemetryAt = Date.now();
+            resolve(cachedMirrorTelemetry);
+          } catch {
+            resolve(cachedMirrorTelemetry);
+          }
+        });
+      });
+      req.on("timeout", () => {
+        req.destroy();
+        resolve(cachedMirrorTelemetry);
+      });
+      req.on("error", () => resolve(cachedMirrorTelemetry));
+    } catch {
+      resolve(cachedMirrorTelemetry);
+    }
+  });
+}
+
 app.get("/health", async (req, res) => {
   // Check Google Drive backup (fast with cache)
   if (!cachedDriveBackup || (Date.now() - lastDriveBackupFetchTime > DRIVE_BACKUP_CACHE_TTL_MS)) {
@@ -441,6 +485,8 @@ app.get("/health", async (req, res) => {
     source: "server_storage"
   };
 
+  const haTelemetry = await fetchHaMirrorTelemetry();
+
   res.json({
     status: "ok",
     systemVersion: SYSTEM_VERSION,
@@ -471,6 +517,8 @@ app.get("/health", async (req, res) => {
     lastAutoBackup: realBackup,
     manualLock: false,
     manualLockExpiredAt: null,
+    haMode: haTelemetry?.mode || null,
+    mirrorAudit: haTelemetry?.mirrorAudit || null,
     uptime: Math.floor(process.uptime()),
     timestamp: new Date().toISOString(),
   });
