@@ -302,8 +302,14 @@ async function getDeadStockRadar(pool, { branchId = 1, minDays = 90, search = ""
     filters.push(`p.manufacturer = $${params.length}`);
   }
   if (search && search.trim()) {
-    params.push(`%${search.trim()}%`);
-    filters.push(`(p.name ILIKE $${params.length} OR p.id::text = $${params.length} OR COALESCE(p.manufacturer, '') ILIKE $${params.length})`);
+    const cleanSearch = search.trim();
+    params.push(`%${cleanSearch}%`);
+    const likeIdx = params.length;
+    params.push(cleanSearch);
+    const exactIdx = params.length;
+    filters.push(
+      `(p.name ILIKE $${likeIdx} OR COALESCE(p.barcode, '') ILIKE $${likeIdx} OR p.id::text = $${exactIdx} OR COALESCE(p.manufacturer, '') ILIKE $${likeIdx} OR EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id AND COALESCE(pv.barcode, '') ILIKE $${likeIdx}))`,
+    );
   }
 
   const sql = `
@@ -331,6 +337,7 @@ async function getDeadStockRadar(pool, { branchId = 1, minDays = 90, search = ""
     SELECT
       p.id AS product_id,
       p.name,
+      p.barcode,
       p.manufacturer,
       ${pkgExpr} AS package,
       ${costExpr} AS unit_cost,
@@ -399,6 +406,7 @@ async function getDeadStockRadar(pool, { branchId = 1, minDays = 90, search = ""
       matched.push({
         product_id: Number(r.product_id),
         name: r.name,
+        barcode: r.barcode || "",
         manufacturer: r.manufacturer || "غير محدد",
         package: r.package || "",
         unit_cost: round2(r.unit_cost),
@@ -814,6 +822,7 @@ async function getClearanceLiquidationReport(pool, { branchId, from, to }) {
       SELECT
         ii.product_id,
         MAX(ii.product_name) AS product_name,
+        MAX(p.barcode) AS barcode,
         MAX(p.manufacturer) AS manufacturer,
         COUNT(DISTINCT i.id)::int AS invoices_count,
         COALESCE(SUM(CASE WHEN COALESCE(ii.is_return, false) THEN -ii.quantity ELSE ii.quantity END), 0)::numeric AS units_cleared,
@@ -859,6 +868,7 @@ async function getClearanceLiquidationReport(pool, { branchId, from, to }) {
       return {
         product_id: Number(r.product_id),
         product_name: r.product_name,
+        barcode: r.barcode || "",
         manufacturer: r.manufacturer || "غير محدد",
         invoices_count: Number(r.invoices_count || 0),
         units_cleared: Number(r.units_cleared || 0),
