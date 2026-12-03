@@ -257,6 +257,51 @@ ${linksBlock}
 شاكرين لتعاملكم الراقي وثقتكم الدائمة بنا! 🌟`,
 ];
 
+// 🔄 Updated Invoice Templates (Retail & Wholesale)
+const RETAIL_UPDATE_TEMPLATES = [
+  (name, invNum, finance, linksBlock) => `*آل عاشور عدس | House of Glass* ✨
+تحياتنا لك يا ${name}، تم *تحديث* بيانات فاتورتك بنجاح! 🔄
+
+📄 *فاتورة محدّثة:* #${invNum}
+${finance}
+
+${linksBlock}
+
+سعداء بخدمتك دائماً! 🌟`,
+
+  (name, invNum, finance, linksBlock) => `*آل عاشور عدس | House of Glass* 💎
+أهلاً بك يا ${name}، إليك البيان المحدّث لفاتورتك بعد التعديل: 🔄
+
+📄 *فاتورة محدّثة:* #${invNum}
+${finance}
+
+${linksBlock}
+
+شكراً لثقتك بنا وفي خدمتك دائماً! ✨`,
+];
+
+const WHOLESALE_UPDATE_TEMPLATES = [
+  (name, invNum, finance, linksBlock) => `*آل عاشور عدس | كبار العملاء والجملة* 🤝
+تحياتنا لك يا ${name}، تم *تحديث* بيان فاتورتك بنجاح! 🔄
+
+📄 *فاتورة جملة محدّثة:* #${invNum}
+${finance}
+
+${linksBlock}
+
+شاكرين لتعاملكم الراقي وثقتكم الدائمة بنا! 🌟`,
+
+  (name, invNum, finance, linksBlock) => `*آل عاشور عدس | قسم الجملة* 📋
+بيان محدّث لفاتورة الجملة بعد التعديل للعميل: ${name} 🔄
+
+📄 *فاتورة محدّثة:* #${invNum}
+${finance}
+
+${linksBlock}
+
+بالبركة إن شاء الله، وفي خدمتك دائماً! 🚚`,
+];
+
 /**
  * Check if this normalized phone number has NEVER received a successful WhatsApp
  * invoice message before. Ensures the WhatsApp Channel invite is sent strictly
@@ -627,6 +672,7 @@ function buildInvoiceMessage({
   invoiceType = 'retail',
   currency = 'ج.م',
   isNewCustomer = false,
+  isUpdate = false,
   templateIndex = null,
 }) {
   const invoiceNumber = `INV-${invoiceId}`;
@@ -653,7 +699,9 @@ function buildInvoiceMessage({
     channelUrl: QUAZLINK_CONFIG.channelUrl,
   });
 
-  const poolTemplates = isWholesale ? WHOLESALE_TEMPLATES : RETAIL_TEMPLATES;
+  const poolTemplates = isUpdate
+    ? (isWholesale ? WHOLESALE_UPDATE_TEMPLATES : RETAIL_UPDATE_TEMPLATES)
+    : (isWholesale ? WHOLESALE_TEMPLATES : RETAIL_TEMPLATES);
   const selectedIndex =
     templateIndex !== null && templateIndex >= 0 && templateIndex < poolTemplates.length
       ? templateIndex
@@ -702,6 +750,7 @@ async function dispatchInvoiceWhatsApp({
   invoiceType,
   currency = 'ج.م',
   force = false,
+  isUpdate = false,
 }) {
   if (!QUAZLINK_CONFIG.enabled) {
     console.log(`[QuazLink] Service disabled by configuration. Skipping invoice #${invoiceId}`);
@@ -833,6 +882,7 @@ async function dispatchInvoiceWhatsApp({
     invoiceType: targetInvoiceType || 'retail',
     currency,
     isNewCustomer,
+    isUpdate,
   });
 
   const senderStoreName = isWholesale ? 'معرض آل عاشور عدس - كبار العملاء والتوزيع' : QUAZLINK_CONFIG.storeName;
@@ -918,7 +968,7 @@ async function dispatchInvoiceWhatsApp({
  * Resend an invoice WhatsApp notification manually.
  * Requires user authentication & validates invoice existence.
  */
-async function resendInvoiceWhatsApp(invoiceId, userId = null) {
+async function resendInvoiceWhatsApp(invoiceId, userId = null, options = {}) {
   const id = Number(invoiceId);
   if (!id) throw new Error('معرف الفاتورة غير صالح');
 
@@ -933,7 +983,12 @@ async function resendInvoiceWhatsApp(invoiceId, userId = null) {
   }
 
   const invoice = invRes.rows[0];
-  if (!invoice.customer_phone) {
+  const overridePhone =
+    typeof options?.phone === 'string' && options.phone.trim()
+      ? options.phone.trim()
+      : null;
+  const targetPhone = overridePhone || invoice.customer_phone;
+  if (!targetPhone) {
     throw new Error('لا يوجد رقم هاتف مسجل لهذه الفاتورة');
   }
 
@@ -950,7 +1005,7 @@ async function resendInvoiceWhatsApp(invoiceId, userId = null) {
 
   const result = await dispatchInvoiceWhatsApp({
     invoiceId: invoice.id,
-    customerPhone: invoice.customer_phone,
+    customerPhone: targetPhone,
     customerName: invoice.customer_name,
     subtotal: invoice.subtotal,
     discount: effectiveDiscount,
@@ -964,6 +1019,7 @@ async function resendInvoiceWhatsApp(invoiceId, userId = null) {
     invoiceType: resolvedType,
     currency: 'ج.م',
     force: true, // Bypass debounce for manual user resend
+    isUpdate: Boolean(options?.isUpdate),
   });
 
   return result;

@@ -7942,6 +7942,10 @@ app.post("/invoices/:id/resend-whatsapp", authMiddleware, async (req, res) => {
     const result = await quazlinkService.resendInvoiceWhatsApp(
       invoiceId,
       req.user?.id,
+      {
+        isUpdate: Boolean(req.body?.is_update),
+        phone: typeof req.body?.phone === "string" ? req.body.phone.trim() : undefined,
+      },
     );
 
     const io = req.app.get("io");
@@ -8436,6 +8440,7 @@ SET
 
     if (
       movement_type === "sale" &&
+      req.body.skip_auto_whatsapp !== true &&
       (customer_phone || req.body.customer_phone)
     ) {
       setImmediate(() => {
