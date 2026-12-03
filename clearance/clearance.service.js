@@ -463,6 +463,9 @@ async function listClearanceOffers(pool, { branchId, activeOnly = false }) {
       CASE WHEN co.branch_id = 2 THEN COALESCE(p.wholesale_price, 0) ELSE COALESCE(p.retail_price, 0) END AS current_normal_price,
       CASE WHEN co.branch_id = 2 THEN COALESCE(NULLIF(p.purchase_price, 0), p.retail_purchase_price, 0)
            ELSE COALESCE(NULLIF(p.retail_purchase_price, 0), p.purchase_price, 0) END AS current_cost,
+      tp.name AS trigger_product_name,
+      tp.barcode AS trigger_product_barcode,
+      CASE WHEN co.branch_id = 2 THEN COALESCE(tp.wholesale_price, 0) ELSE COALESCE(tp.retail_price, 0) END AS trigger_product_price,
       COALESCE((
         SELECT SUM(s.quantity) FROM stock s
         WHERE s.product_id = co.product_id AND s.warehouse_id = co.branch_id
@@ -487,6 +490,8 @@ async function listClearanceOffers(pool, { branchId, activeOnly = false }) {
       ), 0)::numeric AS total_commission
     FROM product_clearance_offers co
     JOIN products p ON p.id = co.product_id
+    LEFT JOIN products tp
+      ON tp.id = NULLIF((co.bundle_config->>'trigger_product_id'), '')::int
     ${where}
     ORDER BY co.is_active DESC, co.updated_at DESC, co.id DESC
     `,
@@ -505,6 +510,14 @@ async function listClearanceOffers(pool, { branchId, activeOnly = false }) {
       id: Number(r.id),
       product_id: Number(r.product_id),
       branch_id: Number(r.branch_id),
+      bundle_config: r.bundle_config
+        ? {
+            ...r.bundle_config,
+            trigger_product_name: r.trigger_product_name || null,
+            trigger_product_barcode: r.trigger_product_barcode || null,
+            trigger_product_price: round2(r.trigger_product_price || 0),
+          }
+        : null,
       promo_price: r.promo_price != null ? round2(r.promo_price) : null,
       original_price_snapshot: round2(r.original_price_snapshot || r.current_normal_price),
       cost_snapshot: costSnap,
@@ -536,8 +549,15 @@ async function getActiveOffersMap(pool, branchId) {
       co.bundle_config, co.original_price_snapshot, co.cost_snapshot, co.floor_price,
       co.cash_only, co.no_extra_discount, co.no_return, co.auto_disable_on_zero_stock,
       co.commission_type, co.commission_value, co.starts_at, co.ends_at, co.is_active, co.notes,
-      tp.name AS trigger_product_name
+      p.name AS product_name,
+      p.barcode AS product_barcode,
+      p.manufacturer AS product_manufacturer,
+      CASE WHEN co.branch_id = 2 THEN p.wholesale_package ELSE p.retail_package END AS product_package,
+      tp.name AS trigger_product_name,
+      tp.barcode AS trigger_product_barcode,
+      CASE WHEN co.branch_id = 2 THEN COALESCE(tp.wholesale_price, 0) ELSE COALESCE(tp.retail_price, 0) END AS trigger_product_price
     FROM product_clearance_offers co
+    JOIN products p ON p.id = co.product_id
     LEFT JOIN products tp
       ON tp.id = NULLIF((co.bundle_config->>'trigger_product_id'), '')::int
     WHERE co.branch_id = $1
@@ -553,11 +573,20 @@ async function getActiveOffersMap(pool, branchId) {
       id: Number(r.id),
       product_id: Number(r.product_id),
       branch_id: Number(r.branch_id),
+      product_name: r.product_name || null,
+      product_barcode: r.product_barcode || null,
+      product_manufacturer: r.product_manufacturer || null,
+      product_package: r.product_package || null,
       offer_type: r.offer_type,
       promo_price: r.promo_price != null ? round2(r.promo_price) : null,
       tiers: Array.isArray(r.tiers) ? r.tiers : [],
       bundle_config: r.bundle_config
-        ? { ...r.bundle_config, trigger_product_name: r.trigger_product_name || null }
+        ? {
+            ...r.bundle_config,
+            trigger_product_name: r.trigger_product_name || null,
+            trigger_product_barcode: r.trigger_product_barcode || null,
+            trigger_product_price: round2(r.trigger_product_price || 0),
+          }
         : null,
       original_price_snapshot: round2(r.original_price_snapshot),
       cost_snapshot: round2(r.cost_snapshot),
