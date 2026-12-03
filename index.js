@@ -2380,8 +2380,29 @@ async function getInvoiceItemCostSnapshot(
   variantId,
   invoiceType,
   client = pool,
+  packageName = "",
 ) {
-  const resolvedVariantId = Number(variantId) || 0;
+  let resolvedVariantId = Number(variantId) || 0;
+  const normalizedPkg = normalizePackageName(packageName).toLowerCase();
+
+  if (resolvedVariantId === 0 && normalizedPkg && Number(productId) > 0) {
+    const meta = await getProductVariantPackageMeta(productId, client);
+    const basePkg =
+      invoiceType === "retail"
+        ? meta.baseRetailPackage
+        : meta.baseWholesalePackage;
+    if (!basePkg || normalizedPkg !== basePkg) {
+      const pkgMap =
+        invoiceType === "retail"
+          ? meta.retailVariantPackageMap
+          : meta.wholesaleVariantPackageMap;
+      const matched = Number(pkgMap.get(normalizedPkg) || 0);
+      if (matched > 0) {
+        resolvedVariantId = matched;
+      }
+    }
+  }
+
   const result = await client.query(
     `
     SELECT
@@ -2733,6 +2754,7 @@ async function buildOnlineInvoiceItems(items, invoiceType, client = pool) {
         item.variant_id,
         invoiceType,
         client,
+        item.package,
       ),
     });
   }
@@ -2755,6 +2777,11 @@ async function getProductVariantPackageMeta(
       validVariantIds: new Set(),
       variantPackageMap: new Map(),
       basePackages: new Set(),
+      baseRetailPackage: "",
+      baseWholesalePackage: "",
+      retailVariantPackageMap: new Map(),
+      wholesaleVariantPackageMap: new Map(),
+      variantPackageById: new Map(),
     };
   }
 
@@ -2776,10 +2803,15 @@ async function getProductVariantPackageMeta(
   const basePackages = new Set();
   const variantPackageMap = new Map();
   const validVariantIds = new Set();
+  const retailVariantPackageMap = new Map();
+  const wholesaleVariantPackageMap = new Map();
+  const variantPackageById = new Map();
 
   const productRow = productResult.rows[0] || {};
   const wholesalePackage = normalizePackageName(productRow.wholesale_package);
   const retailPackage = normalizePackageName(productRow.retail_package);
+  const baseWholesalePackage = wholesalePackage.toLowerCase();
+  const baseRetailPackage = retailPackage.toLowerCase();
 
   if (wholesalePackage) basePackages.add(wholesalePackage);
   if (retailPackage) basePackages.add(retailPackage);
@@ -2794,12 +2826,25 @@ async function getProductVariantPackageMeta(
       variant.wholesale_package,
     );
     const variantRetailPackage = normalizePackageName(variant.retail_package);
+    const vWholesaleLower = variantWholesalePackage.toLowerCase();
+    const vRetailLower = variantRetailPackage.toLowerCase();
+
+    variantPackageById.set(variantId, {
+      retail: vRetailLower,
+      wholesale: vWholesaleLower,
+    });
 
     if (variantWholesalePackage) {
       variantPackageMap.set(variantWholesalePackage, variantId);
+      if (vWholesaleLower && !wholesaleVariantPackageMap.has(vWholesaleLower)) {
+        wholesaleVariantPackageMap.set(vWholesaleLower, variantId);
+      }
     }
     if (variantRetailPackage) {
       variantPackageMap.set(variantRetailPackage, variantId);
+      if (vRetailLower && !retailVariantPackageMap.has(vRetailLower)) {
+        retailVariantPackageMap.set(vRetailLower, variantId);
+      }
     }
   }
 
@@ -2807,6 +2852,11 @@ async function getProductVariantPackageMeta(
     validVariantIds,
     variantPackageMap,
     basePackages,
+    baseRetailPackage,
+    baseWholesalePackage,
+    retailVariantPackageMap,
+    wholesaleVariantPackageMap,
+    variantPackageById,
   };
 
   cache.set(normalizedProductId, meta);
@@ -2883,6 +2933,62 @@ async function resolveInvoiceItemVariantId(
   return 0;
 }
 
+/**
+ * Resolves the variant ID to use for unit cost lookup (`cost_price`), independent
+ * of retail stock unification (which stores `variant_id = 0` on retail invoice rows).
+ * Matches an explicit valid `variant_id` first, or falls back to matching `item.package`
+ * against a variant whose package differs from the base product's package.
+ */
+async function resolveInvoiceItemCostVariantId(
+  item,
+  invoiceType,
+  client = pool,
+  cache = new Map(),
+) {
+  const incomingVariantId = Number(item?.variant_id || 0);
+  const productId = Number(item?.product_id || 0);
+  const packageLower = normalizePackageName(item?.package).toLowerCase();
+
+  if (!productId) {
+    return incomingVariantId > 0 ? incomingVariantId : 0;
+  }
+
+  const meta = await getProductVariantPackageMeta(productId, client, cache);
+  const basePkg =
+    invoiceType === "retail"
+      ? meta.baseRetailPackage
+      : meta.baseWholesalePackage;
+  const pkgMap =
+    invoiceType === "retail"
+      ? meta.retailVariantPackageMap
+      : meta.wholesaleVariantPackageMap;
+
+  if (incomingVariantId > 0 && meta.validVariantIds.has(incomingVariantId)) {
+    const vPkgs = meta.variantPackageById?.get(incomingVariantId);
+    const vPkg = invoiceType === "retail" ? vPkgs?.retail : vPkgs?.wholesale;
+    if (!packageLower || !vPkg || packageLower === vPkg) {
+      return incomingVariantId;
+    }
+  }
+
+  if (packageLower && (!basePkg || packageLower !== basePkg)) {
+    const matched = Number(pkgMap?.get(packageLower) || 0);
+    if (matched > 0) {
+      return matched;
+    }
+  }
+
+  if (packageLower && basePkg && packageLower === basePkg) {
+    return 0;
+  }
+
+  if (incomingVariantId > 0 && meta.validVariantIds.has(incomingVariantId)) {
+    return incomingVariantId;
+  }
+
+  return 0;
+}
+
 async function normalizeInvoiceItemsForStorage(
   items,
   invoiceType,
@@ -2936,12 +3042,17 @@ async function normalizeInvoiceItemsForStorage(
         const basePackages = new Set();
         const wholesalePkg = normalizePackageName(pRow.wholesale_package);
         const retailPkg = normalizePackageName(pRow.retail_package);
+        const baseWholesalePackage = wholesalePkg.toLowerCase();
+        const baseRetailPackage = retailPkg.toLowerCase();
         if (wholesalePkg) basePackages.add(wholesalePkg);
         if (retailPkg) basePackages.add(retailPkg);
 
         const vRows = variantsByProduct.get(pid) || [];
         const validVariantIds = new Set();
         const variantPackageMap = new Map();
+        const retailVariantPackageMap = new Map();
+        const wholesaleVariantPackageMap = new Map();
+        const variantPackageById = new Map();
 
         for (const v of vRows) {
           const vid = Number(v.id || 0);
@@ -2949,14 +3060,35 @@ async function normalizeInvoiceItemsForStorage(
           validVariantIds.add(vid);
           const vWholesale = normalizePackageName(v.wholesale_package);
           const vRetail = normalizePackageName(v.retail_package);
-          if (vWholesale) variantPackageMap.set(vWholesale, vid);
-          if (vRetail) variantPackageMap.set(vRetail, vid);
+          const vWholesaleLower = vWholesale.toLowerCase();
+          const vRetailLower = vRetail.toLowerCase();
+          variantPackageById.set(vid, {
+            retail: vRetailLower,
+            wholesale: vWholesaleLower,
+          });
+          if (vWholesale) {
+            variantPackageMap.set(vWholesale, vid);
+            if (vWholesaleLower && !wholesaleVariantPackageMap.has(vWholesaleLower)) {
+              wholesaleVariantPackageMap.set(vWholesaleLower, vid);
+            }
+          }
+          if (vRetail) {
+            variantPackageMap.set(vRetail, vid);
+            if (vRetailLower && !retailVariantPackageMap.has(vRetailLower)) {
+              retailVariantPackageMap.set(vRetailLower, vid);
+            }
+          }
         }
 
         variantMetaCache.set(pid, {
           validVariantIds,
           variantPackageMap,
           basePackages,
+          baseRetailPackage,
+          baseWholesalePackage,
+          retailVariantPackageMap,
+          wholesaleVariantPackageMap,
+          variantPackageById,
         });
       }
     }
@@ -2985,9 +3117,16 @@ async function normalizeInvoiceItemsForStorage(
       client,
       variantMetaCache,
     );
+    const costVariantId = await resolveInvoiceItemCostVariantId(
+      item,
+      invoiceType,
+      client,
+      variantMetaCache,
+    );
 
     let costPrice = 0;
     const vid = Number(variantId || 0);
+    const costVid = Number(costVariantId || 0);
     let pRow = productCostCache.get(pid);
     if (!pRow && pid > 0) {
       try {
@@ -3002,7 +3141,20 @@ async function normalizeInvoiceItemsForStorage(
         }
       } catch {}
     }
-    const vRow = variantCostCache.get(`${pid}:${vid}`);
+    let vRow = costVid > 0 ? variantCostCache.get(`${pid}:${costVid}`) : undefined;
+    if (costVid > 0 && !vRow && pid > 0) {
+      try {
+        const vRes = await client.query(
+          `SELECT id, product_id, wholesale_package, retail_package, purchase_price, retail_purchase_price
+           FROM product_variants WHERE id = $1 AND product_id = $2 LIMIT 1`,
+          [costVid, pid],
+        );
+        if (vRes.rows.length > 0) {
+          vRow = vRes.rows[0];
+          variantCostCache.set(`${pid}:${costVid}`, vRow);
+        }
+      } catch {}
+    }
 
     if (pRow) {
       const productPurchasePrice = Number(pRow.purchase_price || 0);
@@ -3028,9 +3180,10 @@ async function normalizeInvoiceItemsForStorage(
     } else {
       costPrice = await getInvoiceItemCostSnapshot(
         item.product_id,
-        variantId,
+        costVid,
         invoiceType,
         client,
+        item.package,
       );
     }
 
@@ -3398,34 +3551,58 @@ function invalidateProductsCache() {
 async function fetchAdminCostMapFromDb() {
   const [productsRes, variantsRes] = await Promise.all([
     pool.query(
-      `SELECT id, purchase_price, retail_purchase_price, retail_master_product_id, COALESCE(is_clearance, false) AS is_clearance
+      `SELECT id, purchase_price, retail_purchase_price, retail_master_product_id,
+              wholesale_package, retail_package, COALESCE(is_clearance, false) AS is_clearance
        FROM products`,
     ),
     pool.query(
-      `SELECT id, product_id, purchase_price, retail_purchase_price
+      `SELECT id, product_id, purchase_price, retail_purchase_price,
+              wholesale_package, retail_package
        FROM product_variants`,
     ),
   ]);
 
   const products = {};
+  const basePkgByProduct = new Map();
   for (const row of productsRes.rows) {
-    products[Number(row.id)] = {
+    const pid = Number(row.id);
+    products[pid] = {
       p: Number(row.purchase_price || 0),
       rp: Number(row.retail_purchase_price || 0),
       m: Number(row.retail_master_product_id || 0),
       c: Boolean(row.is_clearance),
     };
+    basePkgByProduct.set(pid, {
+      r: normalizePackageName(row.retail_package).toLowerCase(),
+      w: normalizePackageName(row.wholesale_package).toLowerCase(),
+    });
   }
 
   const variants = {};
+  const variantByPackage = {};
   for (const row of variantsRes.rows) {
-    variants[`${Number(row.product_id)}:${Number(row.id)}`] = {
+    const pid = Number(row.product_id);
+    const vid = Number(row.id);
+    const rpkg = normalizePackageName(row.retail_package).toLowerCase();
+    const wpkg = normalizePackageName(row.wholesale_package).toLowerCase();
+    variants[`${pid}:${vid}`] = {
       p: Number(row.purchase_price || 0),
       rp: Number(row.retail_purchase_price || 0),
+      ...(rpkg ? { rpkg } : {}),
+      ...(wpkg ? { wpkg } : {}),
     };
+    const basePkg = basePkgByProduct.get(pid);
+    if (rpkg && (!basePkg?.r || rpkg !== basePkg.r)) {
+      const k = `${pid}:retail:${rpkg}`;
+      if (!(k in variantByPackage)) variantByPackage[k] = vid;
+    }
+    if (wpkg && (!basePkg?.w || wpkg !== basePkg.w)) {
+      const k = `${pid}:wholesale:${wpkg}`;
+      if (!(k in variantByPackage)) variantByPackage[k] = vid;
+    }
   }
 
-  return { products, variants };
+  return { products, variants, variantByPackage };
 }
 
 async function fetchProductsFromDb(invoiceType, warehouseId, movementType) {
