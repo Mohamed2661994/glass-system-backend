@@ -1500,6 +1500,7 @@ const soundUpload = multer({
 const {
   invalidateProductStockCache,
   invalidateCustomerBalancesCache,
+  invalidateManufacturerAnalyticsCache,
 } = require("./reports/reports.controller");
 const ownerController = require("./owner/owner.controller");
 
@@ -1567,6 +1568,9 @@ app.use((req, res, next) => {
         }
         if (shouldInvalidateDashboard) {
           invalidateDashboardStatsCache();
+        }
+        if (shouldInvalidateDashboard || shouldInvalidateBalances || channel === "data:clearance") {
+          invalidateManufacturerAnalyticsCache();
         }
         if (shouldInvalidateBalances) {
           invalidateCustomerBalancesCache();

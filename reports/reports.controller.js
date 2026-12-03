@@ -3040,6 +3040,11 @@ const _mfgAnalyticsCache = new Map();
 const _mfgTimelineCache = new Map();
 let _sysChampCache = { value: null, expiresAt: 0 };
 
+exports.invalidateManufacturerAnalyticsCache = () => {
+  _mfgAnalyticsCache.clear();
+  _mfgTimelineCache.clear();
+};
+
 function _getCachedMap(cache, key) {
   const hit = cache.get(key);
   if (hit && hit.expiresAt > Date.now()) return hit.data;
@@ -3080,12 +3085,14 @@ exports.getManufacturerAnalytics = async (req, res) => {
       stock_filter = "all",
       include_debts,
       clearance_mode,
+      fresh,
     } = req.query;
 
     const normalizedManufacturer = String(manufacturer || "").trim().toLowerCase();
     const isApplyDistribution = apply_distribution === 'true';
     const isIncludeDebts = include_debts === 'true' || include_debts === true;
     const isSkipTimeline = skip_timeline === 'true';
+    const bypassCache = fresh === '1' || fresh === 'true';
     const clearanceMode = normalizeClearanceMode(clearance_mode);
     const clearanceFilterSql = getClearanceConditionSql("iis", clearanceMode);
 
@@ -3096,8 +3103,10 @@ exports.getManufacturerAnalytics = async (req, res) => {
         chart_date_from, chart_date_to, date_from, date_to,
         timeline_interval, isApplyDistribution, isIncludeDebts, clearanceMode,
       });
-      const cachedTl = _getCachedMap(_mfgTimelineCache, tlCacheKey);
-      if (cachedTl) return res.json({ timeline: cachedTl });
+      if (!bypassCache) {
+        const cachedTl = _getCachedMap(_mfgTimelineCache, tlCacheKey);
+        if (cachedTl) return res.json({ timeline: cachedTl });
+      }
 
       const filledTimeline = await getTimelineAnalytics({
         normalizedManufacturer,
@@ -3124,9 +3133,11 @@ exports.getManufacturerAnalytics = async (req, res) => {
       isSkipTimeline,
       ...(isSkipTimeline ? {} : { chart_invoice_type, timeline_interval, chart_date_from, chart_date_to, isIncludeDebts }),
     });
-    const cachedFull = _getCachedMap(_mfgAnalyticsCache, fullCacheKey);
-    if (cachedFull) {
-      return res.json(cachedFull);
+    if (!bypassCache) {
+      const cachedFull = _getCachedMap(_mfgAnalyticsCache, fullCacheKey);
+      if (cachedFull) {
+        return res.json(cachedFull);
+      }
     }
 
     // 1. Build all independent queries and run them in PARALLEL (Promise.all) instead of sequentially!
