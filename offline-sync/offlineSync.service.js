@@ -561,6 +561,43 @@ async function stageSession(pool, io, user, body) {
 }
 
 /**
+ * Helper: Look up exact item cost_price snapshot from product_variants / products (matches POST /invoices/retail & /invoices).
+ */
+async function resolveOfflineItemCostPrice(client, productId, variantId, invoiceType, pkg) {
+  const pid = Number(productId);
+  if (!pid) return 0;
+  const vid = Number(variantId || 0);
+  const pRes = await client.query(
+    `SELECT purchase_price, retail_purchase_price FROM products WHERE id = $1 LIMIT 1`,
+    [pid],
+  );
+  const pRow = pRes.rows[0] || {};
+  let vRow = null;
+  if (vid > 0) {
+    const vRes = await client.query(
+      `SELECT purchase_price, retail_purchase_price FROM product_variants WHERE id = $1 LIMIT 1`,
+      [vid],
+    );
+    vRow = vRes.rows[0] || null;
+  } else if (pkg) {
+    const vRes = await client.query(
+      `SELECT purchase_price, retail_purchase_price FROM product_variants WHERE product_id = $1 AND package = $2 LIMIT 1`,
+      [pid, pkg],
+    );
+    vRow = vRes.rows[0] || null;
+  }
+  const vRetail = Number(vRow?.retail_purchase_price || 0);
+  const pRetail = Number(pRow.retail_purchase_price || 0);
+  const vPurch = Number(vRow?.purchase_price || 0);
+  const pPurch = Number(pRow.purchase_price || 0);
+
+  if (invoiceType === "retail") {
+    return vRetail || pRetail || vPurch || pPurch || 0;
+  }
+  return vPurch || pPurch || vRetail || pRetail || 0;
+}
+
+/**
  * Helper: Execute a single CREATE_INVOICE inside an active transaction with TOCTOU stock locks.
  */
 async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
@@ -571,6 +608,7 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
   const isReturn = Boolean(p.is_return);
   const warehouseId = getWarehouseIdForInvoice(invoiceType, branchId);
   const items = Array.isArray(p.items) ? p.items : [];
+  const rawExtras = Array.isArray(p.extras) ? p.extras : [];
 
   // Deduplicate check inside tx
   const dup = await client.query(`SELECT id FROM invoices WHERE client_uuid = $1 LIMIT 1`, [reqRow.client_uuid]);
@@ -578,16 +616,21 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
     return { live_id: dup.rows[0].id, deduplicated: true };
   }
 
-  // Resolve customer_id (remap temp 900M+ IDs via tempIdMap)
+  // Resolve customer_id (remap temp 900M+ IDs via tempIdMap, or match existing live customer by name/phone)
   let customerId = p.customer_id ? Number(p.customer_id) : null;
   if (customerId && customerId >= 900000000) {
     customerId = tempIdMap.customer.get(customerId) || null;
   }
+  if (!customerId && movementType !== "purchase" && p.customer_name && String(p.customer_name).trim()) {
+    const cMatch = await client.query(
+      `SELECT id FROM customers WHERE LOWER(TRIM(name)) = LOWER(TRIM($1)) LIMIT 1`,
+      [String(p.customer_name)],
+    );
+    if (cMatch.rows.length) customerId = cMatch.rows[0].id;
+  }
 
   // Lock stock rows for all items (consistent order by product_id to prevent deadlocks)
   const sortedItems = [...items].sort((a, b) => Number(a.product_id) - Number(b.product_id));
-  const movType = getMovementTypeForInvoice(movementType, isReturn);
-  const sign = getStockDeltaSign(movType);
 
   for (const item of sortedItems) {
     const pid = Number(item.product_id);
@@ -605,13 +648,33 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
     );
   }
 
+  const normalizedExtras = rawExtras
+    .filter((ex) => ex && String(ex.description || "").trim() && Number(ex.quantity || 0) > 0)
+    .map((ex) => {
+      const qty = Number(ex.quantity || 0);
+      const price = Number(ex.price || 0);
+      return {
+        description: String(ex.description).trim(),
+        quantity: qty,
+        price,
+        total: Math.round(qty * price * 100) / 100,
+      };
+    });
+  const extrasTotal = Math.round(normalizedExtras.reduce((s, e) => s + e.total, 0) * 100) / 100;
+
   const subtotal = Number(p.subtotal ?? p.total_before_discount ?? p.total ?? p.final_total ?? 0);
   const total = Number(p.total ?? p.final_total ?? subtotal);
   const paidAmount = Number(p.paid_amount || 0);
   const previousBalance = Number(p.previous_balance || 0);
-  const additionalAmount = Number(p.additional_amount || 0);
+  const additionalAmount =
+    invoiceType === "retail" && extrasTotal > 0
+      ? extrasTotal
+      : Number(p.additional_amount || 0);
   const manualDiscount = Number(p.manual_discount ?? p.extra_discount ?? 0);
-  const discountTotal = Number(p.discount_total ?? p.items_discount ?? manualDiscount ?? 0);
+  const discountTotal =
+    p.discount_total !== undefined
+      ? Number(p.discount_total)
+      : Number(p.items_discount || 0) + manualDiscount;
   const remainingAmount =
     p.remaining_amount !== undefined
       ? Number(p.remaining_amount)
@@ -666,21 +729,30 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
   );
   const liveInvoiceId = invRes.rows[0].id;
 
-  // Insert invoice_items + stock_movements + atomic stock update
+  // Insert invoice_items + stock_movements + atomic stock update (matches POST /invoices/retail & /invoices 100%)
   for (const item of sortedItems) {
     const pid = Number(item.product_id);
     const vid = Number(item.variant_id || 0);
     const qty = Number(item.quantity || 0);
     const price = Number(item.price || 0);
     const disc = Number(item.discount || 0);
-    const lineTotal = Number(item.total !== undefined ? item.total : qty * price - disc);
+    const lineTotal =
+      item.total !== undefined
+        ? Number(item.total)
+        : Math.round((price * qty - disc * qty) * 100) / 100;
+    const itemIsReturn = Boolean(item.is_return);
+    const costPrice =
+      item.cost_price !== undefined && item.cost_price !== null
+        ? Number(item.cost_price)
+        : await resolveOfflineItemCostPrice(client, pid, vid, invoiceType, item.package || null);
 
     await client.query(
       `INSERT INTO invoice_items (
          invoice_id, product_id, quantity, price, product_name,
-         unit, discount, total, notes, package, variant_id, is_return, cost_price, is_clearance
+         unit, discount, total, notes, package, variant_id, is_return, cost_price,
+         is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         liveInvoiceId,
         pid,
@@ -691,15 +763,21 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
         disc,
         lineTotal,
         item.notes || null,
-        item.package || null,
-        vid || null,
-        Boolean(item.is_return),
-        item.cost_price !== undefined ? Number(item.cost_price) : null,
+        item.package || "",
+        vid,
+        itemIsReturn,
+        costPrice,
         Boolean(item.is_clearance),
+        item.clearance_offer_id || null,
+        item.clearance_original_price ?? null,
+        Number(item.clearance_commission || 0),
+        Boolean(item.clearance_no_return),
       ],
     );
 
-    if (pid && qty > 0 && sign !== 0) {
+    const itemMovType = getMovementTypeForInvoice(movementType, itemIsReturn || isReturn);
+    const itemSign = getStockDeltaSign(itemMovType);
+    if (pid && qty > 0 && itemSign !== 0) {
       await client.query(
         `INSERT INTO stock_movements (
            warehouse_id, product_id, variant_id, movement_type, quantity,
@@ -709,13 +787,13 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
         [
           warehouseId,
           pid,
-          vid || null,
-          movType,
+          vid,
+          itemMovType,
           qty,
           liveInvoiceId,
           reqRow.offline_ref ? `مزامنة أوفلاين (${reqRow.offline_ref})` : null,
-          user?.id || null,
-          user?.full_name || user?.username || null,
+          p.created_by || user?.id || null,
+          p.created_by_name || user?.full_name || user?.username || null,
         ],
       );
 
@@ -723,9 +801,18 @@ async function executeCreateInvoice(client, reqRow, tempIdMap, user) {
         `UPDATE stock
          SET quantity = quantity + $1, updated_at = NOW()
          WHERE warehouse_id = $2 AND product_id = $3 AND COALESCE(variant_id, 0) = $4`,
-        [sign * qty, warehouseId, pid, vid],
+        [itemSign * qty, warehouseId, pid, vid],
       );
     }
+  }
+
+  // Insert invoice_extras if present
+  for (const ex of normalizedExtras) {
+    await client.query(
+      `INSERT INTO invoice_extras (invoice_id, description, quantity, price, total)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [liveInvoiceId, ex.description, ex.quantity, ex.price, ex.total],
+    );
   }
 
   // Sync linked cash_in for sale invoices with paid_amount > 0
@@ -821,14 +908,23 @@ async function executeUpdateInvoice(client, reqRow, user, forceOverrideConflict)
     const qty = Number(item.quantity || 0);
     const price = Number(item.price || 0);
     const disc = Number(item.discount || 0);
-    const lineTotal = Number(item.total !== undefined ? item.total : qty * price - disc);
+    const lineTotal =
+      item.total !== undefined
+        ? Number(item.total)
+        : Math.round((price * qty - disc * qty) * 100) / 100;
+    const itemIsReturn = Boolean(item.is_return);
+    const costPrice =
+      item.cost_price !== undefined && item.cost_price !== null
+        ? Number(item.cost_price)
+        : await resolveOfflineItemCostPrice(client, pid, vid, liveInv.invoice_type, item.package || null);
 
     await client.query(
       `INSERT INTO invoice_items (
          invoice_id, product_id, quantity, price, product_name,
-         unit, discount, total, notes, package, variant_id, is_return, cost_price, is_clearance
+         unit, discount, total, notes, package, variant_id, is_return, cost_price,
+         is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return
        )
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
       [
         targetId,
         pid,
@@ -839,15 +935,21 @@ async function executeUpdateInvoice(client, reqRow, user, forceOverrideConflict)
         disc,
         lineTotal,
         item.notes || null,
-        item.package || null,
-        vid || null,
-        Boolean(item.is_return),
-        item.cost_price !== undefined ? Number(item.cost_price) : null,
+        item.package || "",
+        vid,
+        itemIsReturn,
+        costPrice,
         Boolean(item.is_clearance),
+        item.clearance_offer_id || null,
+        item.clearance_original_price ?? null,
+        Number(item.clearance_commission || 0),
+        Boolean(item.clearance_no_return),
       ],
     );
 
-    if (pid && qty > 0 && sign !== 0) {
+    const itemMovType = getMovementTypeForInvoice(liveInv.movement_type, itemIsReturn || Boolean(liveInv.is_return));
+    const itemSign = getStockDeltaSign(itemMovType);
+    if (pid && qty > 0 && itemSign !== 0) {
       await client.query(
         `INSERT INTO stock (warehouse_id, product_id, variant_id, quantity)
          VALUES ($1, $2, $3, 0)
@@ -863,8 +965,8 @@ async function executeUpdateInvoice(client, reqRow, user, forceOverrideConflict)
         [
           warehouseId,
           pid,
-          vid || null,
-          movType,
+          vid,
+          itemMovType,
           qty,
           targetId,
           `اعتماد تعديل أوفلاين (${reqRow.offline_ref || reqRow.client_uuid.slice(0, 8)})`,
@@ -875,7 +977,7 @@ async function executeUpdateInvoice(client, reqRow, user, forceOverrideConflict)
       await client.query(
         `UPDATE stock SET quantity = quantity + $1, updated_at = NOW()
          WHERE warehouse_id = $2 AND product_id = $3 AND COALESCE(variant_id, 0) = $4`,
-        [sign * qty, warehouseId, pid, vid],
+        [itemSign * qty, warehouseId, pid, vid],
       );
     }
   }
