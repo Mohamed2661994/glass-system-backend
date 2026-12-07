@@ -581,7 +581,9 @@ async function resolveOfflineItemCostPrice(client, productId, variantId, invoice
     vRow = vRes.rows[0] || null;
   } else if (pkg) {
     const vRes = await client.query(
-      `SELECT purchase_price, retail_purchase_price FROM product_variants WHERE product_id = $1 AND package = $2 LIMIT 1`,
+      `SELECT purchase_price, retail_purchase_price FROM product_variants
+       WHERE product_id = $1 AND (retail_package = $2 OR wholesale_package = $2 OR label = $2)
+       LIMIT 1`,
       [pid, pkg],
     );
     vRow = vRes.rows[0] || null;
