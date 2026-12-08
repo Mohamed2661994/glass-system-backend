@@ -1412,9 +1412,11 @@ async function autoBackupToDrive() {
   }
 }
 
-// Run auto-backup every hour (first one after 2 minutes of startup)
-setTimeout(() => autoBackupToDrive(), 2 * 60 * 1000);
-setInterval(() => autoBackupToDrive(), 60 * 60 * 1000);
+// Run auto-backup every hour (first one after 2 minutes of startup) — skipped in Local Offline Mirror mode
+if (process.env.GLASS_LOCAL_MIRROR !== "1") {
+  setTimeout(() => autoBackupToDrive(), 2 * 60 * 1000);
+  setInterval(() => autoBackupToDrive(), 60 * 60 * 1000);
+}
 
 /* ── Admin: Restore from Google Drive → local DB (SSE progress) ── */
 app.post("/admin/restore", requireAdminRole, async (req, res) => {
@@ -18610,27 +18612,31 @@ runStartupMigrations().finally(() => {
 
   server.listen(PORT, "0.0.0.0", () => {
     console.log(`🚀 Server + Socket running on port ${PORT}`);
-    initClusterRealtimeSync();
     prewarmProductsCache();
-    setTimeout(() => ownerController.warmOwnerCache(broadcastRealtime), 5000);
-    stockWatchdogService.initStartupAudit(io);
     setTimeout(() => ensureStockTransferIndexes(1), 4000);
-    // 🔔 Warehouse Rents 3-day pre-due & annual increase reminder scheduler
-    setTimeout(() => {
-      warehouseRentsController
-        .syncWarehouseRentReminders({ broadcastRealtime, sendPushToUser })
-        .catch(() => {});
-    }, 8000);
-    setInterval(() => {
-      warehouseRentsController
-        .syncWarehouseRentReminders({ broadcastRealtime, sendPushToUser })
-        .catch(() => {});
-    }, 6 * 60 * 60 * 1000);
-    try {
-      const { initQuazAi } = require("./quaz-ai");
-      initQuazAi(app);
-    } catch (aiErr) {
-      console.error("[Quaz AI] Failed to initialize:", aiErr.message);
+    if (process.env.GLASS_LOCAL_MIRROR !== "1") {
+      initClusterRealtimeSync();
+      setTimeout(() => ownerController.warmOwnerCache(broadcastRealtime), 5000);
+      stockWatchdogService.initStartupAudit(io);
+      // 🔔 Warehouse Rents 3-day pre-due & annual increase reminder scheduler
+      setTimeout(() => {
+        warehouseRentsController
+          .syncWarehouseRentReminders({ broadcastRealtime, sendPushToUser })
+          .catch(() => {});
+      }, 8000);
+      setInterval(() => {
+        warehouseRentsController
+          .syncWarehouseRentReminders({ broadcastRealtime, sendPushToUser })
+          .catch(() => {});
+      }, 6 * 60 * 60 * 1000);
+      try {
+        const { initQuazAi } = require("./quaz-ai");
+        initQuazAi(app);
+      } catch (aiErr) {
+        console.error("[Quaz AI] Failed to initialize:", aiErr.message);
+      }
+    } else {
+      console.log("⚡ [Lite Local Mirror] Skipped online-only schedulers (Drive Backup, Quaz AI, Watchdog, Owner Cache).");
     }
   });
 

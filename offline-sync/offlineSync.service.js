@@ -1587,6 +1587,14 @@ async function getDeltaSync(pool, user, query) {
        is_active, manufacturer, NULL::numeric AS retail_purchase_price, barcode,
        wholesale_package, retail_package, description, has_wholesale, created_at, updated_at`;
 
+  const clearanceCols = isAdmin
+    ? `*`
+    : `id, product_id, branch_id, offer_type, promo_price, tiers, bundle_config,
+       original_price_snapshot, NULL::numeric AS cost_snapshot, floor_price,
+       cash_only, no_extra_discount, no_return, auto_disable_on_zero_stock,
+       commission_type, commission_value, initial_stock_qty, starts_at, ends_at,
+       is_active, notes, created_by, created_by_name, created_at, updated_at`;
+
   const userCols = `id, username, password, full_name, role, branch_id, permissions, theme, created_at, updated_at`;
 
   const data = {};
@@ -1598,6 +1606,7 @@ async function getDeltaSync(pool, user, query) {
       manufacturers,
       products,
       variants,
+      clearanceOffers,
       stock,
       customers,
       customerPhones,
@@ -1607,6 +1616,7 @@ async function getDeltaSync(pool, user, query) {
       appSettings,
       invoices,
       invoiceItems,
+      invoiceExtras,
       cashIn,
       cashOut,
       stockMovements,
@@ -1616,6 +1626,7 @@ async function getDeltaSync(pool, user, query) {
       pool.query(`SELECT * FROM manufacturers ORDER BY id`),
       pool.query(`SELECT ${productCols} FROM products ORDER BY id`),
       pool.query(`SELECT * FROM product_variants ORDER BY id`),
+      pool.query(`SELECT ${clearanceCols} FROM product_clearance_offers ORDER BY id`),
       pool.query(`SELECT * FROM stock`),
       pool.query(`SELECT * FROM customers ORDER BY id`),
       pool.query(`SELECT * FROM customer_phones ORDER BY id`),
@@ -1627,6 +1638,7 @@ async function getDeltaSync(pool, user, query) {
       pool.query(`SELECT * FROM app_settings`),
       pool.query(`SELECT * FROM invoices WHERE COALESCE(invoice_date, created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY id`),
       pool.query(`SELECT ii.* FROM invoice_items ii JOIN invoices i ON i.id = ii.invoice_id WHERE COALESCE(i.invoice_date, i.created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY ii.id`),
+      pool.query(`SELECT ie.* FROM invoice_extras ie JOIN invoices i ON i.id = ie.invoice_id WHERE COALESCE(i.invoice_date, i.created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY ie.id`),
       pool.query(`SELECT * FROM cash_in WHERE COALESCE(transaction_date, created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY id`),
       pool.query(`SELECT * FROM cash_out WHERE COALESCE(transaction_date, created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY id`),
       pool.query(`SELECT * FROM stock_movements WHERE created_at >= NOW() - INTERVAL '45 days' ORDER BY id`),
@@ -1638,6 +1650,7 @@ async function getDeltaSync(pool, user, query) {
       manufacturers: manufacturers.rows,
       products: products.rows,
       product_variants: variants.rows,
+      product_clearance_offers: clearanceOffers.rows,
       stock: stock.rows,
       customers: customers.rows,
       customer_phones: customerPhones.rows,
@@ -1647,6 +1660,7 @@ async function getDeltaSync(pool, user, query) {
       app_settings: appSettings.rows,
       invoices: invoices.rows,
       invoice_items: invoiceItems.rows,
+      invoice_extras: invoiceExtras.rows,
       cash_in: cashIn.rows,
       cash_out: cashOut.rows,
       stock_movements: stockMovements.rows,
@@ -1654,9 +1668,11 @@ async function getDeltaSync(pool, user, query) {
     });
   } else {
     const [
+      branches,
       manufacturers,
       products,
       variants,
+      clearanceOffers,
       stock,
       customers,
       customerPhones,
@@ -1666,14 +1682,17 @@ async function getDeltaSync(pool, user, query) {
       appSettings,
       invoices,
       invoiceItems,
+      invoiceExtras,
       cashIn,
       cashOut,
       stockMovements,
       deletions,
     ] = await Promise.all([
+      pool.query(`SELECT * FROM branches ORDER BY id`),
       pool.query(`SELECT * FROM manufacturers WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT ${productCols} FROM products WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM product_variants WHERE updated_at > $1 ORDER BY id`, [since]),
+      pool.query(`SELECT ${clearanceCols} FROM product_clearance_offers WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM stock WHERE updated_at > $1`, [since]),
       pool.query(`SELECT * FROM customers WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM customer_phones WHERE updated_at > $1 ORDER BY id`, [since]),
@@ -1685,22 +1704,25 @@ async function getDeltaSync(pool, user, query) {
       pool.query(`SELECT * FROM app_settings WHERE updated_at > $1`, [since]),
       pool.query(`SELECT * FROM invoices WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM invoice_items WHERE updated_at > $1 ORDER BY id`, [since]),
+      pool.query(`SELECT ie.* FROM invoice_extras ie JOIN invoices i ON i.id = ie.invoice_id WHERE ie.created_at > $1 OR i.updated_at > $1 ORDER BY ie.id`, [since]),
       pool.query(`SELECT * FROM cash_in WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM cash_out WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM stock_movements WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(
         `SELECT table_name, pk_value, deleted_at FROM sync_deletions
          WHERE deleted_at > $1
-           AND table_name IN ('invoices','invoice_items','cash_in','cash_out','customers','customer_phones','suppliers','supplier_phones','products','product_variants','manufacturers','stock','stock_movements','users')
+           AND table_name IN ('invoices','invoice_items','invoice_extras','cash_in','cash_out','customers','customer_phones','suppliers','supplier_phones','products','product_variants','product_clearance_offers','manufacturers','stock','stock_movements','users')
          ORDER BY deleted_at ASC`,
         [since],
       ),
     ]);
 
     Object.assign(data, {
+      branches: branches.rows,
       manufacturers: manufacturers.rows,
       products: products.rows,
       product_variants: variants.rows,
+      product_clearance_offers: clearanceOffers.rows,
       stock: stock.rows,
       customers: customers.rows,
       customer_phones: customerPhones.rows,
@@ -1710,6 +1732,7 @@ async function getDeltaSync(pool, user, query) {
       app_settings: appSettings.rows,
       invoices: invoices.rows,
       invoice_items: invoiceItems.rows,
+      invoice_extras: invoiceExtras.rows,
       cash_in: cashIn.rows,
       cash_out: cashOut.rows,
       stock_movements: stockMovements.rows,
