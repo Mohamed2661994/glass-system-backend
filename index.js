@@ -1804,7 +1804,9 @@ pool
   .query(
     `
   ALTER TABLE stock_transfer_items
-    ADD COLUMN IF NOT EXISTS received BOOLEAN DEFAULT FALSE
+    ADD COLUMN IF NOT EXISTS received BOOLEAN DEFAULT FALSE;
+  ALTER TABLE stock_transfer_items
+    ADD COLUMN IF NOT EXISTS received_at TIMESTAMPTZ;
   `,
   )
   .then(() => console.log("✅ stock_transfer_items.received column ready"))
@@ -9851,7 +9853,7 @@ app.get("/dashboard/aggregate", authMiddleware, async (req, res) => {
       // 3. Low stock count (with memory caching)
       fetchLowStockReorderCount(),
 
-      // 4. Stock transfers for date
+      // 4. Stock transfers for date (+ automatic carryover of unreceived active items from prior days)
       pool.query(
         `SELECT
            sti.id, sti.transfer_id, sti.product_id,
@@ -9862,15 +9864,36 @@ app.get("/dashboard/aggregate", authMiddleware, async (req, res) => {
            CASE WHEN st.status = 'cancelled' THEN 'cancelled' ELSE sti.status END AS status,
            st.status AS transfer_status, st.created_at,
            COALESCE(sti.received, false) AS received,
-           sti.notes
+           sti.received_at,
+           sti.notes,
+           (st.created_at < $1::date::timestamp) AS is_carried_over,
+           to_char(st.created_at, 'YYYY-MM-DD') AS original_date,
+           GREATEST(0, ($1::date - st.created_at::date))::int AS days_overdue
          FROM stock_transfer_items sti
          JOIN stock_transfers st ON st.id = sti.transfer_id
          JOIN products p ON p.id = sti.product_id
          JOIN warehouses fw ON fw.id = sti.from_warehouse_id
          JOIN warehouses tw ON tw.id = sti.to_warehouse_id
-         WHERE st.created_at >= $1::date::timestamp
-           AND st.created_at < ($1::date + INTERVAL '1 day')::timestamp
-         ORDER BY st.created_at ASC, sti.id ASC`,
+         WHERE
+           (
+             st.created_at >= $1::date::timestamp
+             AND st.created_at < ($1::date + INTERVAL '1 day')::timestamp
+           )
+           OR (
+             st.created_at < $1::date::timestamp
+             AND st.created_at >= GREATEST('2026-12-01'::date, ($1::date - INTERVAL '14 days')::date)::timestamp
+             AND COALESCE(sti.status, 'active') <> 'cancelled'
+             AND COALESCE(st.status, 'active') <> 'cancelled'
+             AND (
+               (COALESCE(sti.received, false) = false AND $1::date >= (NOW() AT TIME ZONE 'Africa/Cairo')::date)
+               OR (
+                 COALESCE(sti.received, false) = true
+                 AND sti.received_at >= $1::date::timestamp
+                 AND sti.received_at < ($1::date + INTERVAL '1 day')::timestamp
+               )
+             )
+           )
+         ORDER BY (st.created_at < $1::date::timestamp) DESC, st.created_at ASC, sti.id ASC`,
         [date],
       ).catch((err) => {
         console.error("Dashboard Aggregate Transfers Error:", err);
@@ -15249,16 +15272,36 @@ app.get("/stock-transfers/by-date", async (req, res) => {
         st.status         AS transfer_status,
         st.created_at,
         COALESCE(sti.received, false) AS received,
-        sti.notes
-        
+        sti.received_at,
+        sti.notes,
+        (st.created_at < $1::date::timestamp) AS is_carried_over,
+        to_char(st.created_at, 'YYYY-MM-DD') AS original_date,
+        GREATEST(0, ($1::date - st.created_at::date))::int AS days_overdue
       FROM stock_transfer_items sti
       JOIN stock_transfers st ON st.id = sti.transfer_id
       JOIN products p ON p.id = sti.product_id
       JOIN warehouses fw ON fw.id = sti.from_warehouse_id
       JOIN warehouses tw ON tw.id = sti.to_warehouse_id
-      WHERE st.created_at >= $1::date::timestamp
-        AND st.created_at < ($1::date + INTERVAL '1 day')::timestamp
-      ORDER BY st.created_at ASC, sti.id ASC
+      WHERE
+        (
+          st.created_at >= $1::date::timestamp
+          AND st.created_at < ($1::date + INTERVAL '1 day')::timestamp
+        )
+        OR (
+          st.created_at < $1::date::timestamp
+          AND st.created_at >= GREATEST('2026-12-01'::date, ($1::date - INTERVAL '14 days')::date)::timestamp
+          AND COALESCE(sti.status, 'active') <> 'cancelled'
+          AND COALESCE(st.status, 'active') <> 'cancelled'
+          AND (
+            (COALESCE(sti.received, false) = false AND $1::date >= (NOW() AT TIME ZONE 'Africa/Cairo')::date)
+            OR (
+              COALESCE(sti.received, false) = true
+              AND sti.received_at >= $1::date::timestamp
+              AND sti.received_at < ($1::date + INTERVAL '1 day')::timestamp
+            )
+          )
+        )
+      ORDER BY (st.created_at < $1::date::timestamp) DESC, st.created_at ASC, sti.id ASC
       `,
       [date],
     );
@@ -15909,7 +15952,8 @@ app.patch(
         ),
         upd AS (
           UPDATE stock_transfer_items sti
-          SET received = $1
+          SET received = $1,
+              received_at = CASE WHEN $1 THEN NOW() ELSE NULL END
           FROM caller c, target t
           WHERE sti.id = t.id
             AND (c.branch_id = 1 OR c.role = 'admin' OR c.username = 'admin')
