@@ -673,21 +673,21 @@ function buildCustomerPaymentMessage({
 }
 
 const SUPPLIER_PAYMENT_TEMPLATES = [
-  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* ✨
+  (displayName, paymentBlock) => `*معرض آل عاشور عدس | (House of Glass)* ✨
 تحياتنا لكم يا ${displayName}، تم سداد دفعة نقدية لحسابكم بنجاح! 🤝
 
 ${paymentBlock}
 
 شاكرين حسن تعاونكم الدائم معنا، ونتطلع لاستمرار العمل المثمر بيننا! 🌟`,
 
-  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* 💐
+  (displayName, paymentBlock) => `*معرض آل عاشور عدس | (House of Glass)* 💐
 أهلاً بكم يا ${displayName}، نحيطكم علماً بأنه تم صرف وقيد دفعة لحسابكم بنجاح ✅
 
 ${paymentBlock}
 
 مع خالص التحية والتقدير لتعاملكم الراقي معنا! ✨`,
 
-  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* 📋
+  (displayName, paymentBlock) => `*معرض آل عاشور عدس | (House of Glass)* 📋
 تحياتنا يا ${displayName}، إليكم بيان سداد دفعة المورد وتحديث رصيد الحساب:
 
 ${paymentBlock}
