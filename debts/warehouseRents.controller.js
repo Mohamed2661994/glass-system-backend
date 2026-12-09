@@ -1,4 +1,15 @@
 const pool = require("../db");
+const {
+  isR2Configured,
+  detectRealImageType,
+  sanitizeOriginalFilename,
+  buildWarehouseRentAttachmentKey,
+  computeSha256,
+  uploadAttachmentToR2,
+  getAttachmentFromR2,
+  deleteAttachmentFromR2,
+  deleteAttachmentsFromR2BestEffort,
+} = require("../services/r2InvoiceAttachments.service");
 
 // ==========================================
 // Helpers: Cairo Dates, Validation & Formatting
@@ -143,6 +154,7 @@ async function ensureWarehouseRentsTables() {
         to_regclass('public.warehouse_rents') AS t1,
         to_regclass('public.warehouse_rent_payments') AS t2,
         to_regclass('public.warehouse_rent_adjustments') AS t3,
+        to_regclass('public.warehouse_rent_attachments') AS t4,
         to_regclass('public.idx_notifications_reminder_key') AS idx,
         (SELECT COUNT(*)::int FROM information_schema.columns
          WHERE table_schema = 'public' AND table_name = 'notifications'
@@ -153,6 +165,7 @@ async function ensureWarehouseRentsTables() {
       existing.t1 &&
       existing.t2 &&
       existing.t3 &&
+      existing.t4 &&
       existing.idx &&
       Number(existing.notif_cols) === 3
     ) {
@@ -220,6 +233,24 @@ async function ensureWarehouseRentsTables() {
       );
 
       CREATE INDEX IF NOT EXISTS idx_wra_rent_id ON warehouse_rent_adjustments(rent_id);
+
+      CREATE TABLE IF NOT EXISTS warehouse_rent_attachments (
+        id SERIAL PRIMARY KEY,
+        rent_id INTEGER NOT NULL REFERENCES warehouse_rents(id) ON DELETE CASCADE,
+        billing_month VARCHAR(7) NOT NULL,
+        storage_provider VARCHAR(30) NOT NULL DEFAULT 'r2',
+        object_key TEXT NOT NULL UNIQUE,
+        original_name VARCHAR(255) DEFAULT '',
+        mime_type VARCHAR(100) NOT NULL,
+        file_size INTEGER NOT NULL DEFAULT 0,
+        sha256 VARCHAR(64) DEFAULT '',
+        uploaded_by INTEGER,
+        uploaded_by_name VARCHAR(150) DEFAULT '',
+        created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_wra_att_rent_month
+        ON warehouse_rent_attachments(rent_id, billing_month);
 
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS to_user_id INTEGER;
       ALTER TABLE notifications ADD COLUMN IF NOT EXISTS reminder_key VARCHAR(160);
@@ -298,6 +329,7 @@ function computeWarehouseRentComputed(
   rentPayments = [],
   rentAdjustments = [],
   todayIso = getCairoToday(),
+  attachmentsCountByMonth = new Map(),
 ) {
   const monthlyRent = round2(rawRent.monthly_rent);
   const dueDay = Number(rawRent.due_day) || 1;
@@ -387,6 +419,7 @@ function computeWarehouseRentComputed(
       is_paid: isPaid,
       days_until_due: daysUntilDue,
       status: cycleStatus,
+      attachment_count: Number(attachmentsCountByMonth.get(m) || 0),
       payments: mPayments,
     });
   }
@@ -497,6 +530,10 @@ function computeWarehouseRentComputed(
     reminder_state: reminderState,
     annual_increase: annualIncrease,
     total_paid_all_time: totalPaidAllTime,
+    total_attachments_count: Array.from(attachmentsCountByMonth.values()).reduce(
+      (s, n) => s + Number(n || 0),
+      0,
+    ),
     payments_count: rentPayments.length,
     cycles,
     payments: rentPayments
@@ -506,6 +543,7 @@ function computeWarehouseRentComputed(
         expected_rent: round2(p.expected_rent),
         payment_date: toIsoDateOnly(p.payment_date) || todayIso,
         billing_month_label: formatMonthArabic(p.billing_month),
+        attachment_count: Number(attachmentsCountByMonth.get(p.billing_month) || 0),
       }))
       .sort((a, b) => (b.payment_date || "").localeCompare(a.payment_date || "") || b.id - a.id),
     adjustments: rentAdjustments.map((a) => ({
@@ -521,10 +559,11 @@ function computeWarehouseRentComputed(
 async function fetchAllComputedRents(todayIso = getCairoToday()) {
   await ensureWarehouseRentsTables();
 
-  const [rentsRes, paymentsRes, adjRes] = await Promise.all([
+  const [rentsRes, paymentsRes, adjRes, attCountRes] = await Promise.all([
     pool.query(`SELECT * FROM warehouse_rents ORDER BY CASE WHEN status = 'active' THEN 1 WHEN status = 'paused' THEN 2 ELSE 3 END, id DESC`),
     pool.query(`SELECT * FROM warehouse_rent_payments ORDER BY billing_month ASC, payment_date DESC, id DESC`),
     pool.query(`SELECT * FROM warehouse_rent_adjustments ORDER BY effective_date DESC, id DESC`),
+    pool.query(`SELECT rent_id, billing_month, COUNT(*)::int AS cnt FROM warehouse_rent_attachments GROUP BY rent_id, billing_month`),
   ]);
 
   const payMap = new Map();
@@ -541,12 +580,20 @@ async function fetchAllComputedRents(todayIso = getCairoToday()) {
     adjMap.set(Number(a.rent_id), arr);
   }
 
+  const attCountMap = new Map();
+  for (const row of attCountRes.rows) {
+    const rId = Number(row.rent_id);
+    if (!attCountMap.has(rId)) attCountMap.set(rId, new Map());
+    attCountMap.get(rId).set(row.billing_month, Number(row.cnt || 0));
+  }
+
   return rentsRes.rows.map((r) =>
     computeWarehouseRentComputed(
       r,
       payMap.get(Number(r.id)) || [],
       adjMap.get(Number(r.id)) || [],
       todayIso,
+      attCountMap.get(Number(r.id)) || new Map(),
     ),
   );
 }
@@ -829,7 +876,7 @@ exports.getRentById = async (req, res) => {
   try {
     await ensureWarehouseRentsTables();
     const todayIso = getCairoToday();
-    const [rentRes, payRes, adjRes] = await Promise.all([
+    const [rentRes, payRes, adjRes, attCountRes] = await Promise.all([
       pool.query(`SELECT * FROM warehouse_rents WHERE id = $1`, [rentId]),
       pool.query(
         `SELECT * FROM warehouse_rent_payments WHERE rent_id = $1 ORDER BY billing_month ASC, payment_date DESC, id DESC`,
@@ -839,10 +886,19 @@ exports.getRentById = async (req, res) => {
         `SELECT * FROM warehouse_rent_adjustments WHERE rent_id = $1 ORDER BY effective_date DESC, id DESC`,
         [rentId],
       ),
+      pool.query(
+        `SELECT billing_month, COUNT(*)::int AS cnt FROM warehouse_rent_attachments WHERE rent_id = $1 GROUP BY billing_month`,
+        [rentId],
+      ),
     ]);
 
     if (rentRes.rows.length === 0) {
       return res.status(404).json({ error: "المخزن غير موجود" });
+    }
+
+    const attByMonth = new Map();
+    for (const row of attCountRes.rows) {
+      attByMonth.set(row.billing_month, Number(row.cnt || 0));
     }
 
     return res.json(
@@ -851,6 +907,7 @@ exports.getRentById = async (req, res) => {
         payRes.rows,
         adjRes.rows,
         todayIso,
+        attByMonth,
       ),
     );
   } catch (err) {
@@ -1267,6 +1324,14 @@ exports.deleteRent = async (req, res) => {
     await client.query("BEGIN");
     txStarted = true;
 
+    const attKeysRes = await client.query(
+      `SELECT object_key FROM warehouse_rent_attachments WHERE rent_id = $1`,
+      [rentId],
+    );
+    const objectKeysToDelete = attKeysRes.rows
+      .map((r) => r.object_key)
+      .filter(Boolean);
+
     const del = await client.query(
       `DELETE FROM warehouse_rents WHERE id = $1 RETURNING id, name`,
       [rentId],
@@ -1283,6 +1348,11 @@ exports.deleteRent = async (req, res) => {
 
     await client.query("COMMIT");
     txStarted = false;
+
+    if (objectKeysToDelete.length > 0) {
+      void deleteAttachmentsFromR2BestEffort(objectKeysToDelete);
+    }
+
     return res.json({ success: true, message: "تم حذف المخزن المؤجر بنجاح" });
   } catch (err) {
     if (txStarted && client) await client.query("ROLLBACK").catch(() => {});
@@ -1671,6 +1741,311 @@ exports.applyAnnualIncrease = async (req, res) => {
     return res.status(500).json({ error: "فشل تحديث الزيادة السنوية" });
   } finally {
     if (client) client.release();
+  }
+};
+
+// ==========================================
+// 10. Monthly Rent Receipt Attachments (Cloudflare R2)
+// ==========================================
+
+exports.getRentAttachments = async (req, res) => {
+  const rentId = parseStrictId(req.params.id);
+  const billingMonth = String(req.query.billing_month || "").trim();
+  if (!rentId) {
+    return res.status(400).json({ error: "معرف المخزن غير صالح" });
+  }
+  if (!isValidBillingMonth(billingMonth)) {
+    return res.status(400).json({ error: "الشهر المحاسبي غير صالح (YYYY-MM)" });
+  }
+
+  try {
+    await ensureWarehouseRentsTables();
+    const rentRes = await pool.query(
+      `SELECT id FROM warehouse_rents WHERE id = $1 LIMIT 1`,
+      [rentId],
+    );
+    if (!rentRes.rows.length) {
+      return res.status(404).json({ error: "المخزن غير موجود" });
+    }
+
+    const attRes = await pool.query(
+      `
+      SELECT
+        id,
+        rent_id,
+        billing_month,
+        storage_provider,
+        original_name,
+        mime_type,
+        file_size,
+        sha256,
+        uploaded_by,
+        uploaded_by_name,
+        created_at
+      FROM warehouse_rent_attachments
+      WHERE rent_id = $1 AND billing_month = $2
+      ORDER BY id ASC
+      `,
+      [rentId, billingMonth],
+    );
+
+    return res.json({
+      rent_id: rentId,
+      billing_month: billingMonth,
+      configured: isR2Configured(),
+      attachments: attRes.rows,
+    });
+  } catch (err) {
+    console.error("getRentAttachments error:", err);
+    return res.status(500).json({ error: "فشل تحميل مرفقات إيصال الإيجار" });
+  }
+};
+
+exports.uploadRentAttachments = async (req, res) => {
+  const rentId = parseStrictId(req.params.id);
+  const billingMonth = String(
+    req.body?.billing_month || req.query?.billing_month || "",
+  ).trim();
+  if (!rentId) {
+    return res.status(400).json({ error: "معرف المخزن غير صالح" });
+  }
+  if (!isValidBillingMonth(billingMonth)) {
+    return res.status(400).json({ error: "الشهر المحاسبي غير صالح (YYYY-MM)" });
+  }
+
+  try {
+    await ensureWarehouseRentsTables();
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        error: "خدمة التخزين السحابي (Cloudflare R2) غير مُفعّلة بعد على السيرفر",
+      });
+    }
+
+    const rentRes = await pool.query(
+      `SELECT id FROM warehouse_rents WHERE id = $1 LIMIT 1`,
+      [rentId],
+    );
+    if (!rentRes.rows.length) {
+      return res.status(404).json({ error: "المخزن غير موجود" });
+    }
+
+    const uploadedFiles = [
+      ...((req.files && Array.isArray(req.files.files) && req.files.files) || []),
+      ...((req.files && Array.isArray(req.files.file) && req.files.file) || []),
+    ];
+    if (uploadedFiles.length === 0) {
+      return res.status(400).json({ error: "لم يتم اختيار أي صورة للرفع" });
+    }
+
+    const validated = [];
+    for (const f of uploadedFiles) {
+      const realType = detectRealImageType(f.buffer);
+      if (!realType) {
+        return res.status(400).json({
+          error:
+            "نوع الملف غير مسموح — يُسمح فقط بالصور الحقيقية (JPG / PNG / WebP)",
+        });
+      }
+      validated.push({
+        buffer: f.buffer,
+        mimeType: realType.mimeType,
+        ext: realType.ext,
+        originalName: sanitizeOriginalFilename(f.originalname),
+        fileSize: f.buffer.length,
+        sha256: computeSha256(f.buffer),
+        objectKey: buildWarehouseRentAttachmentKey(rentId, billingMonth, realType.ext),
+      });
+    }
+
+    const uploaderId = req.user?.id || null;
+    const uploaderName =
+      req.user?.full_name || req.user?.username || "الإدارة";
+
+    const insertedRows = [];
+    const uploadedObjectKeys = [];
+
+    try {
+      for (const item of validated) {
+        await uploadAttachmentToR2({
+          objectKey: item.objectKey,
+          buffer: item.buffer,
+          contentType: item.mimeType,
+          metadata: {
+            rent_id: rentId,
+            billing_month: billingMonth,
+            uploaded_by: uploaderId || "",
+            sha256: item.sha256,
+          },
+        });
+        uploadedObjectKeys.push(item.objectKey);
+
+        const insRes = await pool.query(
+          `
+          INSERT INTO warehouse_rent_attachments (
+            rent_id,
+            billing_month,
+            storage_provider,
+            object_key,
+            original_name,
+            mime_type,
+            file_size,
+            sha256,
+            uploaded_by,
+            uploaded_by_name
+          )
+          VALUES ($1, $2, 'r2', $3, $4, $5, $6, $7, $8, $9)
+          RETURNING
+            id,
+            rent_id,
+            billing_month,
+            storage_provider,
+            original_name,
+            mime_type,
+            file_size,
+            sha256,
+            uploaded_by,
+            uploaded_by_name,
+            created_at
+          `,
+          [
+            rentId,
+            billingMonth,
+            item.objectKey,
+            item.originalName,
+            item.mimeType,
+            item.fileSize,
+            item.sha256,
+            uploaderId,
+            uploaderName,
+          ],
+        );
+        insertedRows.push(insRes.rows[0]);
+      }
+    } catch (innerErr) {
+      await deleteAttachmentsFromR2BestEffort(uploadedObjectKeys);
+      throw innerErr;
+    }
+
+    return res.status(201).json({
+      success: true,
+      rent_id: rentId,
+      billing_month: billingMonth,
+      attachments: insertedRows,
+    });
+  } catch (err) {
+    console.error("uploadRentAttachments error:", err);
+    const status = err?.statusCode || 500;
+    return res
+      .status(status)
+      .json({ error: err.message || "فشل رفع صورة إيصال الإيجار إلى Cloudflare R2" });
+  }
+};
+
+exports.getRentAttachmentFile = async (req, res) => {
+  const rentId = parseStrictId(req.params.id);
+  const attId = parseStrictId(req.params.attId);
+  if (!rentId || !attId) {
+    return res.status(400).json({ error: "معرف غير صحيح" });
+  }
+
+  try {
+    await ensureWarehouseRentsTables();
+    const attRes = await pool.query(
+      `
+      SELECT id, rent_id, billing_month, object_key, original_name, mime_type
+      FROM warehouse_rent_attachments
+      WHERE id = $1 AND rent_id = $2
+      LIMIT 1
+      `,
+      [attId, rentId],
+    );
+    if (!attRes.rows.length) {
+      return res.status(404).json({ error: "المرفق غير موجود" });
+    }
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        error: "خدمة التخزين السحابي (Cloudflare R2) غير مُعدّة على السيرفر",
+      });
+    }
+
+    const row = attRes.rows[0];
+    const r2Obj = await getAttachmentFromR2(row.object_key);
+    const bytes = await r2Obj.Body.transformToByteArray();
+    const buffer = Buffer.from(bytes);
+
+    const safeDownloadName = sanitizeOriginalFilename(
+      row.original_name || `rent-${rentId}-${row.billing_month}-${attId}.webp`,
+    );
+    const isDownload = String(req.query.download || "") === "1";
+
+    res.setHeader("Content-Type", row.mime_type || "image/webp");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Content-Security-Policy", "default-src 'none'; sandbox");
+    res.setHeader("Cache-Control", "private, max-age=86400");
+    res.setHeader(
+      "Content-Disposition",
+      `${isDownload ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,
+    );
+    return res.send(buffer);
+  } catch (err) {
+    console.error("getRentAttachmentFile error:", err);
+    const status = err?.statusCode || (err?.name === "NoSuchKey" ? 404 : 500);
+    return res.status(status).json({
+      error:
+        status === 404
+          ? "ملف الصورة غير موجود في التخزين السحابي"
+          : err.message || "فشل جلب صورة إيصال الإيجار",
+    });
+  }
+};
+
+exports.deleteRentAttachment = async (req, res) => {
+  const rentId = parseStrictId(req.params.id);
+  const attId = parseStrictId(req.params.attId);
+  if (!rentId || !attId) {
+    return res.status(400).json({ error: "معرف غير صحيح" });
+  }
+
+  try {
+    await ensureWarehouseRentsTables();
+    const attRes = await pool.query(
+      `
+      SELECT id, rent_id, billing_month, object_key
+      FROM warehouse_rent_attachments
+      WHERE id = $1 AND rent_id = $2
+      LIMIT 1
+      `,
+      [attId, rentId],
+    );
+    if (!attRes.rows.length) {
+      return res.status(404).json({ error: "المرفق غير موجود" });
+    }
+
+    const { object_key: objectKey, billing_month: billingMonth } = attRes.rows[0];
+    if (isR2Configured() && objectKey) {
+      try {
+        await deleteAttachmentFromR2(objectKey);
+      } catch (r2Err) {
+        if (r2Err?.name !== "NoSuchKey") {
+          throw r2Err;
+        }
+      }
+    }
+
+    await pool.query(
+      `DELETE FROM warehouse_rent_attachments WHERE id = $1 AND rent_id = $2`,
+      [attId, rentId],
+    );
+
+    return res.json({
+      success: true,
+      deleted_id: attId,
+      rent_id: rentId,
+      billing_month: billingMonth,
+    });
+  } catch (err) {
+    console.error("deleteRentAttachment error:", err);
+    return res.status(500).json({ error: "فشل حذف مرفق إيصال الإيجار" });
   }
 };
 

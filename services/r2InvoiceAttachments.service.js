@@ -151,6 +151,16 @@ function buildPurchaseAttachmentKey(invoiceId, ext, date = new Date()) {
   return `${cfg.prefix}/${year}/${month}/inv_${safeId}_${uuid}.${safeExt || "webp"}`;
 }
 
+function buildWarehouseRentAttachmentKey(rentId, billingMonth, ext) {
+  const safeId = Number(rentId);
+  const safeMonth = String(billingMonth || "").replace(/[^0-9-]/g, "");
+  const safeExt = String(ext || "webp")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+  const uuid = crypto.randomUUID();
+  return `warehouse-rents/rent_${safeId}/${safeMonth}/${uuid}.${safeExt || "webp"}`;
+}
+
 function computeSha256(buffer) {
   return crypto.createHash("sha256").update(buffer).digest("hex");
 }
@@ -225,6 +235,7 @@ module.exports = {
   detectRealImageType,
   sanitizeOriginalFilename,
   buildPurchaseAttachmentKey,
+  buildWarehouseRentAttachmentKey,
   computeSha256,
   verifyR2BucketConnection,
   uploadAttachmentToR2,

@@ -1,8 +1,29 @@
 const express = require("express");
 const router = express.Router();
+const multer = require("multer");
+const rateLimit = require("express-rate-limit");
 const controller = require("./debts.controller");
 const warehouseRentsController = require("./warehouseRents.controller");
 const capitalInvestorsController = require("./capitalInvestors.controller");
+
+const rentAttachmentUploadLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    success: false,
+    error: "تم تجاوز الحد المسموح لرفع المرفقات، يرجى الانتظار دقيقة.",
+  },
+});
+
+const rentAttachmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 10 * 1024 * 1024,
+    files: 10,
+  },
+});
 
 /**
  * Middleware: Strictly restrict Debts & Personal Liabilities access to Administrators
@@ -46,6 +67,30 @@ router.put("/rents/:id", warehouseRentsController.updateRent);
 router.delete("/rents/:id", warehouseRentsController.deleteRent);
 router.post("/rents/:id/pay", warehouseRentsController.payRent);
 router.post("/rents/:id/apply-increase", warehouseRentsController.applyAnnualIncrease);
+router.get("/rents/:id/attachments", warehouseRentsController.getRentAttachments);
+router.post(
+  "/rents/:id/attachments",
+  rentAttachmentUploadLimiter,
+  (req, res, next) => {
+    rentAttachmentUpload.fields([
+      { name: "files", maxCount: 10 },
+      { name: "file", maxCount: 1 },
+    ])(req, res, (err) => {
+      if (err) {
+        return res.status(400).json({
+          error:
+            err.code === "LIMIT_FILE_SIZE"
+              ? "حجم الصورة يتجاوز الحد الأقصى المسموح (10 ميجابايت)"
+              : err.message || "خطأ في استلام الملفات",
+        });
+      }
+      next();
+    });
+  },
+  warehouseRentsController.uploadRentAttachments,
+);
+router.get("/rents/:id/attachments/:attId/file", warehouseRentsController.getRentAttachmentFile);
+router.delete("/rents/:id/attachments/:attId", warehouseRentsController.deleteRentAttachment);
 
 // 2.6 Operating Capital / Investors Management (MUST be registered before /:id!)
 router.get("/investors/summary", capitalInvestorsController.getSummary);
