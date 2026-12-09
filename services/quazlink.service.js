@@ -31,7 +31,9 @@ const QUAZLINK_CONFIG = {
 // Memory cache for debounce/anti-spam (stores invoiceId / paymentId -> lastSentTimestamp)
 const recentSendsCache = new Map();
 const recentPaymentSendsCache = new Map();
+const recentSupplierPaymentSendsCache = new Map();
 let cashInWhatsappColsReady = false;
+let cashOutWhatsappColsReady = false;
 
 const CUSTOMER_NAME_CANONICAL_SQL = (col) =>
   `lower(regexp_replace(translate(BTRIM(COALESCE(${col}, '')), 'أإآٱىئؤة', 'ااااييوه'), '[[:space:]/\\\\\\-_,.()ًٌٍَُِّْـ]+', '', 'g'))`;
@@ -49,6 +51,22 @@ async function ensureCashInWhatsAppColumns() {
     cashInWhatsappColsReady = true;
   } catch (err) {
     console.warn('[QuazLink] Could not ensure cash_in WhatsApp columns:', err.message);
+  }
+}
+
+async function ensureCashOutWhatsAppColumns() {
+  if (cashOutWhatsappColsReady) return;
+  try {
+    await pool.query(`
+      ALTER TABLE cash_out
+        ADD COLUMN IF NOT EXISTS whatsapp_status VARCHAR(20),
+        ADD COLUMN IF NOT EXISTS whatsapp_phone VARCHAR(30),
+        ADD COLUMN IF NOT EXISTS whatsapp_sent_at TIMESTAMPTZ,
+        ADD COLUMN IF NOT EXISTS whatsapp_error TEXT
+    `);
+    cashOutWhatsappColsReady = true;
+  } catch (err) {
+    console.warn('[QuazLink] Could not ensure cash_out WhatsApp columns:', err.message);
   }
 }
 
@@ -651,6 +669,129 @@ function buildCustomerPaymentMessage({
     displayName,
     templateIndex: selectedIndex,
     message: selectedTemplate(displayName, paymentBlock, linksBlock),
+  };
+}
+
+const SUPPLIER_PAYMENT_TEMPLATES = [
+  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* ✨
+تحياتنا لكم يا ${displayName}، تم سداد دفعة نقدية لحسابكم بنجاح! 🤝
+
+${paymentBlock}
+
+شاكرين حسن تعاونكم الدائم معنا، ونتطلع لاستمرار العمل المثمر بيننا! 🌟`,
+
+  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* 💐
+أهلاً بكم يا ${displayName}، نحيطكم علماً بأنه تم صرف وقيد دفعة لحسابكم بنجاح ✅
+
+${paymentBlock}
+
+مع خالص التحية والتقدير لتعاملكم الراقي معنا! ✨`,
+
+  (displayName, paymentBlock) => `*آل عاشور عدس | معرض القطاعي (House of Glass)* 📋
+تحياتنا يا ${displayName}، إليكم بيان سداد دفعة المورد وتحديث رصيد الحساب:
+
+${paymentBlock}
+
+بالتوفيق دائماً، وفي انتظار التواصل لأي طلبيات قادمة! 🤝`,
+];
+
+function buildSupplierPaymentBlock({
+  cashOutId,
+  permissionNumber,
+  branchId = 1,
+  transactionDate,
+  previousBalance,
+  paidAmount,
+  remainingBalance,
+  notes,
+  currency = 'ج.م',
+}) {
+  const numPaid = Math.max(0, Number(paidAmount || 0));
+  const branchLabel = Number(branchId) === 2 ? 'فرع المخزن - الجملة' : 'فرع المعرض - القطاعي';
+  const formattedDate = formatPaymentDateForDisplay(transactionDate);
+  const voucherLabel = permissionNumber ? `#${permissionNumber}` : `#${cashOutId}`;
+
+  const lines = [
+    `🧾 *إيصال سداد دفعة مورد:* ${voucherLabel} (${branchLabel})`,
+    `📅 *التاريخ:* ${formattedDate}`,
+  ];
+
+  const hasPrevious =
+    previousBalance !== undefined &&
+    previousBalance !== null &&
+    Number.isFinite(Number(previousBalance));
+  const numPrevious = hasPrevious ? Number(previousBalance) : 0;
+
+  if (hasPrevious && Math.abs(numPrevious) > 0.01) {
+    if (numPrevious > 0) {
+      lines.push(`⚖️ *الحساب السابق (لكم):* ${formatAmount(numPrevious)} ${currency}`);
+    } else {
+      lines.push(`⚖️ *رصيد سابق (لنا لديكم):* ${formatAmount(Math.abs(numPrevious))} ${currency}`);
+    }
+  }
+
+  lines.push(`💵 *المبلغ المسدد:* ${formatAmount(numPaid)} ${currency}`);
+
+  const hasRemaining =
+    remainingBalance !== undefined &&
+    remainingBalance !== null &&
+    Number.isFinite(Number(remainingBalance));
+  if (hasRemaining) {
+    const numRemaining = Math.round(Number(remainingBalance) * 100) / 100;
+    if (numRemaining > 0.01) {
+      lines.push(`⏳ *المتبقي لكم:* ${formatAmount(numRemaining)} ${currency}`);
+    } else if (numRemaining < -0.01) {
+      lines.push(`💚 *رصيد دائن (لنا لديكم):* ${formatAmount(Math.abs(numRemaining))} ${currency}`);
+    } else {
+      lines.push(`✅ *حالة الحساب:* خالص بالكامل (المتبقي: 0 ${currency})`);
+    }
+  }
+
+  const cleanNotes = String(notes || '').trim();
+  if (cleanNotes) {
+    lines.push(`📝 *ملاحظات:* ${cleanNotes}`);
+  }
+
+  return lines.join('\n');
+}
+
+function buildSupplierPaymentMessage({
+  cashOutId,
+  permissionNumber,
+  branchId = 1,
+  supplierName,
+  transactionDate,
+  previousBalance,
+  paidAmount,
+  remainingBalance,
+  notes,
+  currency = 'ج.م',
+  templateIndex = null,
+}) {
+  const displayName = formatCustomerDisplayName(supplierName);
+  const paymentBlock = buildSupplierPaymentBlock({
+    cashOutId,
+    permissionNumber,
+    branchId,
+    transactionDate,
+    previousBalance,
+    paidAmount,
+    remainingBalance,
+    notes,
+    currency,
+  });
+
+  const selectedIndex =
+    templateIndex !== null && templateIndex >= 0 && templateIndex < SUPPLIER_PAYMENT_TEMPLATES.length
+      ? templateIndex
+      : Math.floor(Math.random() * SUPPLIER_PAYMENT_TEMPLATES.length);
+  const selectedTemplate = SUPPLIER_PAYMENT_TEMPLATES[selectedIndex];
+
+  return {
+    voucherNumber: permissionNumber ? `SUP-${permissionNumber}` : `SUP-${cashOutId}`,
+    displayName,
+    templateIndex: selectedIndex,
+    message: selectedTemplate(displayName, paymentBlock),
   };
 }
 
@@ -1443,12 +1584,396 @@ async function dispatchCustomerPaymentWhatsApp({
   }
 }
 
+/**
+ * Resolves the best valid Egyptian mobile number for a supplier from supplier_phones or purchase invoices.
+ */
+async function resolveSupplierPhone({ supplierId, explicitPhone }) {
+  const direct = normalizeEgyptianPhone(explicitPhone);
+  if (direct) return direct;
+
+  const sid = Number(supplierId);
+  if (!sid) return null;
+
+  try {
+    const phonesRes = await pool.query(
+      `SELECT phone FROM supplier_phones WHERE supplier_id = $1 AND phone IS NOT NULL AND TRIM(phone) <> '' ORDER BY id ASC`,
+      [sid]
+    );
+    for (const row of phonesRes.rows) {
+      const normalized = normalizeEgyptianPhone(row.phone);
+      if (normalized) return normalized;
+    }
+
+    const invPhoneRes = await pool.query(
+      `SELECT supplier_phone FROM invoices
+       WHERE supplier_id = $1 AND supplier_phone IS NOT NULL AND TRIM(supplier_phone) <> ''
+       ORDER BY id DESC LIMIT 5`,
+      [sid]
+    );
+    for (const row of invPhoneRes.rows) {
+      const normalized = normalizeEgyptianPhone(row.supplier_phone);
+      if (normalized) return normalized;
+    }
+  } catch (err) {
+    console.warn(`[QuazLink] Could not resolve supplier phone for supplier #${sid}:`, err.message);
+  }
+
+  return null;
+}
+
+/**
+ * Computes exact running supplier balance before & after a specific cash_out payment (matches getSupplierDebtDetails).
+ */
+async function computeSupplierPaymentAccountSnapshot({ branchId, supplierId, cashOutId }) {
+  const sid = Number(supplierId);
+  const bid = Number(branchId || 1);
+  const cid = Number(cashOutId);
+  if (!sid || !cid) return null;
+
+  try {
+    const { rows } = await pool.query(
+      `
+      SELECT
+        ledger.record_type,
+        ledger.record_id,
+        ledger.total,
+        ledger.paid_amount,
+        ledger.previous_balance,
+        ledger.adjustment_amount
+      FROM (
+        SELECT
+          'invoice' AS record_type,
+          i.id AS record_id,
+          i.invoice_date AS record_date,
+          (i.created_at AT TIME ZONE 'UTC') AS sort_ts,
+          i.total,
+          i.paid_amount,
+          COALESCE(i.previous_balance, 0) AS previous_balance,
+          0::numeric AS adjustment_amount
+        FROM invoices i
+        WHERE i.supplier_id = $1
+          AND i.branch_id = $2
+          AND i.movement_type = 'purchase'
+          AND i.is_void IS NOT TRUE
+
+        UNION ALL
+
+        SELECT
+          'payment' AS record_type,
+          co.id AS record_id,
+          co.transaction_date AS record_date,
+          (co.created_at AT TIME ZONE 'UTC') AS sort_ts,
+          0 AS total,
+          co.amount AS paid_amount,
+          0 AS previous_balance,
+          0::numeric AS adjustment_amount
+        FROM cash_out co
+        WHERE co.supplier_id = $1
+          AND co.branch_id = $2
+          AND co.entry_type = 'supplier_payment'
+          AND co.invoice_id IS NULL
+
+        UNION ALL
+
+        SELECT
+          'adjustment' AS record_type,
+          sa.id AS record_id,
+          sa.adjustment_date AS record_date,
+          sa.created_at AS sort_ts,
+          CASE WHEN sa.amount > 0 THEN sa.amount ELSE 0 END AS total,
+          CASE WHEN sa.amount < 0 THEN ABS(sa.amount) ELSE 0 END AS paid_amount,
+          0 AS previous_balance,
+          sa.amount AS adjustment_amount
+        FROM supplier_adjustments sa
+        WHERE sa.supplier_id = $1
+          AND sa.branch_id = $2
+      ) ledger
+      ORDER BY
+        ledger.record_date ASC,
+        ledger.sort_ts ASC,
+        CASE ledger.record_type WHEN 'invoice' THEN 1 WHEN 'payment' THEN 2 ELSE 3 END ASC,
+        ledger.record_id ASC
+      `,
+      [sid, bid]
+    );
+
+    const firstInvoiceIdx = rows.findIndex((r) => r.record_type === 'invoice');
+    const hasPriorAdjustment =
+      firstInvoiceIdx > 0 && rows.slice(0, firstInvoiceIdx).some((r) => r.record_type === 'adjustment');
+    let balance =
+      firstInvoiceIdx !== -1 && !hasPriorAdjustment
+        ? Number(rows[firstInvoiceIdx].previous_balance || 0)
+        : 0;
+
+    for (const row of rows) {
+      if (row.record_type === 'payment' && Number(row.record_id) === cid) {
+        const prev = Math.round(balance * 100) / 100;
+        const paid = Number(row.paid_amount || 0);
+        const rem = Math.round((balance - paid) * 100) / 100;
+        return { previousBalance: prev, remainingBalance: rem };
+      }
+      if (row.record_type === 'invoice') {
+        balance += Number(row.total || 0) - Number(row.paid_amount || 0);
+      } else if (row.record_type === 'payment') {
+        balance -= Number(row.paid_amount || 0);
+      } else {
+        balance += Number(row.adjustment_amount || 0);
+      }
+    }
+  } catch (err) {
+    console.warn(`[QuazLink] Could not compute supplier payment balance snapshot for cash_out #${cid}:`, err.message);
+  }
+
+  return null;
+}
+
+/**
+ * Dispatches WhatsApp confirmation & account balance details for a Retail Showroom Supplier Payment (سداد دفعة مورد).
+ */
+async function dispatchSupplierPaymentWhatsApp({
+  cashOutId,
+  branchId,
+  supplierId,
+  supplierName,
+  supplierPhone,
+  permissionNumber,
+  amount,
+  transactionDate,
+  notes,
+  previousBalance,
+  remainingBalance,
+  currency = 'ج.م',
+  force = false,
+}) {
+  if (!QUAZLINK_CONFIG.enabled) {
+    console.log(`[QuazLink] Service disabled by configuration. Skipping supplier payment #${cashOutId}`);
+    return { success: false, reason: 'disabled', error: 'خدمة QuazLink معطلة' };
+  }
+
+  const id = Number(cashOutId);
+  if (!id) {
+    return { success: false, reason: 'invalid_payment_id', error: 'معرف الدفعة غير صحيح' };
+  }
+
+  const now = Date.now();
+  const lastSent = recentSupplierPaymentSendsCache.get(id);
+  if (!force && lastSent && (now - lastSent) < 30000) {
+    console.log(`[QuazLink] Anti-spam debounce triggered for supplier payment #${id}. Skipping duplicate send.`);
+    return { success: false, reason: 'debounced' };
+  }
+
+  let targetBranchId = branchId;
+  let targetSupplierId = supplierId;
+  let targetName = supplierName;
+  let targetPermission = permissionNumber;
+  let targetAmount = amount;
+  let targetDate = transactionDate;
+  let targetNotes = notes;
+  let targetEntryType = 'supplier_payment';
+
+  if (
+    !targetBranchId ||
+    !targetSupplierId ||
+    !targetName ||
+    targetAmount === undefined ||
+    targetAmount === null ||
+    !targetDate
+  ) {
+    const rowRes = await pool.query(
+      `SELECT co.id, co.branch_id, co.supplier_id, co.name, co.amount, co.notes, co.permission_number,
+              co.entry_type, co.invoice_id,
+              to_char(COALESCE(co.transaction_date, co.created_at::date), 'YYYY-MM-DD') AS tx_date,
+              s.name AS supplier_db_name
+       FROM cash_out co
+       LEFT JOIN suppliers s ON s.id = co.supplier_id
+       WHERE co.id = $1 LIMIT 1`,
+      [id]
+    );
+    if (rowRes.rows.length === 0) {
+      return { success: false, reason: 'not_found', error: 'سند الدفعة غير موجود' };
+    }
+    const row = rowRes.rows[0];
+    targetEntryType = row.entry_type;
+    targetBranchId = targetBranchId || Number(row.branch_id);
+    targetSupplierId = targetSupplierId || Number(row.supplier_id);
+    targetName = targetName || row.supplier_db_name || row.name;
+    targetPermission = targetPermission || row.permission_number;
+    if (targetAmount === undefined || targetAmount === null) {
+      targetAmount = Number(row.amount || 0);
+    }
+    targetDate = targetDate || row.tx_date;
+    if (targetNotes === undefined || targetNotes === null) {
+      targetNotes = row.notes;
+    }
+  }
+
+  if (targetEntryType !== 'supplier_payment' || !targetSupplierId) {
+    return { success: false, reason: 'not_supplier_payment', error: 'هذا القيد ليس سداد دفعة مورد' };
+  }
+
+  if (Number(targetBranchId) !== 1) {
+    return { success: false, reason: 'retail_only', error: 'إرسال رسائل سداد الموردين مفعّل لفرع المعرض (القطاعي) فقط' };
+  }
+
+  const cleanPhone = await resolveSupplierPhone({
+    supplierId: targetSupplierId,
+    explicitPhone: supplierPhone,
+  });
+
+  await ensureCashOutWhatsAppColumns();
+
+  if (!cleanPhone) {
+    console.log(`[QuazLink] Supplier payment #${id} for "${targetName}" has no valid mobile phone. Skipping.`);
+    try {
+      await pool.query(
+        `UPDATE cash_out
+         SET whatsapp_status = 'skipped',
+             whatsapp_error = 'لا يوجد رقم هاتف صالح مسجل لهذا المورد'
+         WHERE id = $1`,
+        [id]
+      );
+    } catch {
+      // ignore non-critical column update error
+    }
+    return {
+      success: false,
+      reason: 'no_valid_phone',
+      error: 'لا يوجد رقم موبايل مسجل لهذا المورد — يرجى إضافة رقم المورد أولاً لإرسال رسالة واتساب',
+    };
+  }
+
+  let resolvedPrevious =
+    previousBalance !== undefined && previousBalance !== null && Number.isFinite(Number(previousBalance))
+      ? Number(previousBalance)
+      : undefined;
+  let resolvedRemaining =
+    remainingBalance !== undefined && remainingBalance !== null && Number.isFinite(Number(remainingBalance))
+      ? Number(remainingBalance)
+      : undefined;
+
+  if (resolvedPrevious === undefined || resolvedRemaining === undefined) {
+    const snap = await computeSupplierPaymentAccountSnapshot({
+      branchId: targetBranchId,
+      supplierId: targetSupplierId,
+      cashOutId: id,
+    });
+    if (snap) {
+      if (resolvedPrevious === undefined) resolvedPrevious = snap.previousBalance;
+      if (resolvedRemaining === undefined) resolvedRemaining = snap.remainingBalance;
+    } else if (resolvedPrevious !== undefined && resolvedRemaining === undefined) {
+      resolvedRemaining = Math.round((resolvedPrevious - Number(targetAmount || 0)) * 100) / 100;
+    }
+  }
+
+  const { voucherNumber, displayName, templateIndex, message: customMessage } = buildSupplierPaymentMessage({
+    cashOutId: id,
+    permissionNumber: targetPermission,
+    branchId: targetBranchId,
+    supplierName: targetName,
+    transactionDate: targetDate,
+    previousBalance: resolvedPrevious,
+    paidAmount: targetAmount,
+    remainingBalance: resolvedRemaining,
+    notes: targetNotes,
+    currency,
+  });
+
+  const senderStoreName = QUAZLINK_CONFIG.storeName;
+  const formattedPaid = formatAmount(targetAmount);
+
+  console.log(
+    `[QuazLink] 🚀 Dispatching WhatsApp supplier payment #${id} (branch=${targetBranchId}, template #${templateIndex + 1}) to ${maskPhone(cleanPhone)} (${displayName}, ${formattedPaid} ${currency})...`
+  );
+
+  try {
+    const result = await postToQuazLink({
+      phone: cleanPhone,
+      customerName: displayName,
+      invoiceNumber: voucherNumber,
+      amount: formattedPaid,
+      currency,
+      message: customMessage,
+      storeName: senderStoreName,
+      companyName: senderStoreName,
+      company: senderStoreName,
+      store: senderStoreName,
+    });
+
+    if (result.statusCode >= 200 && result.statusCode < 300 && result.data?.success) {
+      console.log(`[QuazLink] ✅ Supplier payment #${id} successfully dispatched to WhatsApp! Job ID: ${result.data.jobId}`);
+      recentSupplierPaymentSendsCache.set(id, now);
+
+      try {
+        await pool.query(
+          `UPDATE cash_out
+           SET whatsapp_status = 'sent',
+               whatsapp_phone = $1,
+               whatsapp_sent_at = NOW(),
+               whatsapp_error = NULL
+           WHERE id = $2`,
+          [cleanPhone, id]
+        );
+      } catch {
+        // ignore non-critical column update error
+      }
+
+      return {
+        success: true,
+        jobId: result.data.jobId,
+        deliveryMode: result.data.deliveryMode,
+        phone: cleanPhone,
+        previousBalance: resolvedPrevious,
+        remainingBalance: resolvedRemaining,
+      };
+    }
+
+    const errMsg = result.data?.message || result.raw || `HTTP status ${result.statusCode}`;
+    console.warn(`[QuazLink] ⚠️ WhatsApp dispatch returned error for supplier payment #${id}:`, errMsg);
+
+    try {
+      await pool.query(
+        `UPDATE cash_out
+         SET whatsapp_status = 'failed',
+             whatsapp_phone = $1,
+             whatsapp_error = $2
+         WHERE id = $3`,
+        [cleanPhone, errMsg.slice(0, 500), id]
+      );
+    } catch {
+      // ignore non-critical column update error
+    }
+
+    return { success: false, error: errMsg };
+  } catch (netErr) {
+    console.error(`[QuazLink] ❌ Network error dispatching WhatsApp for supplier payment #${id}:`, netErr.message);
+
+    try {
+      await pool.query(
+        `UPDATE cash_out
+         SET whatsapp_status = 'failed',
+             whatsapp_phone = $1,
+             whatsapp_error = $2
+         WHERE id = $3`,
+        [cleanPhone, netErr.message.slice(0, 500), id]
+      );
+    } catch {
+      // ignore non-critical column update error
+    }
+
+    return { success: false, error: netErr.message };
+  }
+}
+
 module.exports = {
   dispatchInvoiceWhatsApp,
   resendInvoiceWhatsApp,
   dispatchCustomerPaymentWhatsApp,
   buildCustomerPaymentMessage,
   buildCustomerPaymentBlock,
+  dispatchSupplierPaymentWhatsApp,
+  buildSupplierPaymentMessage,
+  buildSupplierPaymentBlock,
+  resolveSupplierPhone,
   resolveCustomerPhone,
   normalizeEgyptianPhone,
   maskPhone,

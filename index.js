@@ -13156,9 +13156,109 @@ app.post("/cash/out", authMiddleware, async (req, res) => {
       id: cashOutId,
       permission_number: result.rows[0].permission_number,
     });
+
+    // 📲 Auto-send WhatsApp supplier payment receipt for Retail Showroom (Branch 1)
+    if (Number(branch_id) === 1 && safeEntryType === "supplier_payment" && supplier_id && req.body?.send_whatsapp !== false) {
+      const bodyPrev = req.body?.previous_balance;
+      const bodyRem = req.body?.remaining_balance;
+      const hasPrev = bodyPrev !== undefined && bodyPrev !== null && Number.isFinite(Number(bodyPrev));
+      const hasRem = bodyRem !== undefined && bodyRem !== null && Number.isFinite(Number(bodyRem));
+      setImmediate(() => {
+        quazlinkService
+          .dispatchSupplierPaymentWhatsApp({
+            cashOutId,
+            branchId: Number(branch_id),
+            supplierId: Number(supplier_id),
+            supplierName: name,
+            permissionNumber: result.rows[0].permission_number,
+            amount: Number(amount),
+            transactionDate: date,
+            notes: notes || null,
+            previousBalance: hasPrev ? Number(bodyPrev) : undefined,
+            remainingBalance: hasRem ? Number(bodyRem) : undefined,
+          })
+          .catch((err) => {
+            console.error("[QuazLink] Supplier payment WhatsApp error:", err.message);
+          });
+      });
+    }
   } catch (err) {
     console.error("CASH OUT ERROR:", err);
     res.status(500).json({ error: "خطأ في السيرفر" });
+  }
+});
+
+app.post("/cash/out/:id/send-whatsapp", authMiddleware, async (req, res) => {
+  try {
+    const cashOutId = Number(req.params.id);
+    if (!Number.isInteger(cashOutId) || cashOutId <= 0) {
+      return res.status(400).json({ error: "معرف الدفعة غير صحيح" });
+    }
+
+    const rowRes = await pool.query(
+      `SELECT co.id, co.branch_id, co.supplier_id, co.name, co.amount, co.notes,
+              co.permission_number, co.entry_type, co.invoice_id,
+              to_char(COALESCE(co.transaction_date, co.created_at::date), 'YYYY-MM-DD') AS tx_date,
+              s.name AS supplier_db_name
+       FROM cash_out co
+       LEFT JOIN suppliers s ON s.id = co.supplier_id
+       WHERE co.id = $1 LIMIT 1`,
+      [cashOutId],
+    );
+
+    if (!rowRes.rows.length) {
+      return res.status(404).json({ error: "سند الدفعة غير موجود" });
+    }
+
+    const row = rowRes.rows[0];
+    if (Number(row.branch_id) !== 1) {
+      return res.status(400).json({ error: "إرسال رسائل سداد الموردين مفعّل لفرع المعرض (القطاعي) فقط" });
+    }
+    if (Number(req.user.branch_id) !== 1 && req.user.role !== "admin") {
+      return res.status(403).json({ error: "غير مصرح بإرسال هذا السند" });
+    }
+    if (row.entry_type !== "supplier_payment" || !row.supplier_id) {
+      return res.status(400).json({ error: "هذا القيد ليس سداد دفعة مورد" });
+    }
+
+    const bodyPrev = req.body?.previous_balance;
+    const bodyRem = req.body?.remaining_balance;
+    const hasPrev = bodyPrev !== undefined && bodyPrev !== null && Number.isFinite(Number(bodyPrev));
+    const hasRem = bodyRem !== undefined && bodyRem !== null && Number.isFinite(Number(bodyRem));
+
+    const result = await quazlinkService.dispatchSupplierPaymentWhatsApp({
+      cashOutId: row.id,
+      branchId: Number(row.branch_id),
+      supplierId: Number(row.supplier_id),
+      supplierName: row.supplier_db_name || row.name,
+      permissionNumber: row.permission_number,
+      amount: Number(row.amount || 0),
+      transactionDate: row.tx_date,
+      notes: row.notes || null,
+      previousBalance: hasPrev ? Number(bodyPrev) : undefined,
+      remainingBalance: hasRem ? Number(bodyRem) : undefined,
+      force: true,
+    });
+
+    if (!result.success) {
+      const statusCode = ["no_valid_phone", "not_supplier_payment", "retail_only"].includes(result.reason) ? 400 : 502;
+      return res.status(statusCode).json({
+        success: false,
+        error: result.error || "فشل إرسال إشعار الواتساب عبر QuazLink",
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "تم إرسال إشعار سداد الدفعة للمورد عبر واتساب بنجاح!",
+      phone: result.phone,
+      jobId: result.jobId,
+      previousBalance: result.previousBalance,
+      remainingBalance: result.remainingBalance,
+    });
+  } catch (err) {
+    console.error("[QuazLink] Manual supplier payment WhatsApp error:", err.message);
+    res.status(500).json({ error: "فشل إرسال إشعار سداد الدفعة عبر واتساب" });
   }
 });
 

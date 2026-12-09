@@ -2278,7 +2278,8 @@ exports.getSupplierDebtDetails = async (req, res) => {
         ledger.notes,
         ledger.permission_number,
         ledger.adjustment_amount,
-        ledger.attachment_count
+        ledger.attachment_count,
+        ledger.whatsapp_status
       FROM (
         -- فواتير مشتريات
         SELECT
@@ -2293,7 +2294,8 @@ exports.getSupplierDebtDetails = async (req, res) => {
           NULL AS notes,
           NULL AS permission_number,
           0::numeric AS adjustment_amount,
-          COALESCE(ia.att_count, 0)::int AS attachment_count
+          COALESCE(ia.att_count, 0)::int AS attachment_count,
+          NULL::varchar AS whatsapp_status
         FROM invoices i
         LEFT JOIN (
           SELECT invoice_id, COUNT(*)::int AS att_count
@@ -2317,7 +2319,8 @@ exports.getSupplierDebtDetails = async (req, res) => {
           co.notes,
           co.permission_number,
           0::numeric AS adjustment_amount,
-          0::int AS attachment_count
+          0::int AS attachment_count,
+          co.whatsapp_status
         FROM cash_out co
         ${paymentWhere}
 
@@ -2336,7 +2339,8 @@ exports.getSupplierDebtDetails = async (req, res) => {
           sa.notes,
           'تسوية #' || sa.id::text AS permission_number,
           sa.amount AS adjustment_amount,
-          0::int AS attachment_count
+          0::int AS attachment_count,
+          NULL::varchar AS whatsapp_status
         FROM supplier_adjustments sa
         ${adjustmentWhere}
       ) ledger
