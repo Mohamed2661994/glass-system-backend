@@ -670,7 +670,45 @@ async function refreshOwnerCache(req, res) {
  */
 const WHOLESALE_CUMULATIVE_START_DATE = "2026-12-01";
 
-function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative = true) {
+const stripTreasuryMetaNotes = (raw) =>
+  String(raw || "")
+    .replace(/\{\{[^}]+\}\}/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+const formatTreasuryInLabel = (row) => {
+  const customer = String(row.customer_name || "").trim();
+  const desc = String(row.description || "").trim();
+  const cleanNote = stripTreasuryMetaNotes(row.notes);
+  if (customer) {
+    return row.invoice_id ? `${customer} (فاتورة #${row.invoice_id})` : customer;
+  }
+  if (desc) return desc;
+  if (row.invoice_id) return `فاتورة مبيعات #${row.invoice_id}`;
+  if (cleanNote) return cleanNote;
+  if (row.source_type === "showroom_settlement") return "تسوية نقدية من المعرض";
+  if (row.source_type === "warehouse_settlement") return "تسوية نقدية من المخزن";
+  if (row.source_type === "customer_payment") return "سداد دفعة عميل";
+  return "وارد نقدي";
+};
+
+const formatTreasuryOutLabel = (row) => {
+  const name = String(row.name || "").trim();
+  const reason = String(row.reason || "").trim();
+  const cleanNote = stripTreasuryMetaNotes(row.notes);
+  if (name && reason && name !== reason) return `${name} — ${reason}`;
+  if (name) return name;
+  if (reason) return reason;
+  if (cleanNote) return cleanNote;
+  if (row.entry_type === "supplier_payment") return "سداد مورد";
+  if (row.entry_type === "purchase") return "مشتريات بضاعة";
+  if (row.entry_type === "warehouse_settlement") return "تسوية إلى المخزن";
+  if (row.entry_type === "showroom_settlement") return "تسوية إلى المعرض";
+  if (row.entry_type === "debt_payment") return "سداد قسط / مديونية";
+  return "مصروف تشغيلي";
+};
+
+function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative = true, periodDetailsByBranch = null) {
   const sumBreakdowns = (a, b) => ({
     expenses: Math.round((a.expenses + b.expenses) * 100) / 100,
     purchases: Math.round((a.purchases + b.purchases) * 100) / 100,
@@ -836,6 +874,17 @@ function compileBranchPillars(branchKey, cashByBranch, periodSalesByBranch, peri
       periodCashIn: periodCashInTotal,
       periodCashOut: periodCashOutTotal,
       periodNetCash: periodNetCashFlow,
+      periodInBreakdown: periodDetailsByBranch?.[branchKey]?.inBreakdown || {
+        invoices: 0,
+        customerPayments: 0,
+        warehouseSettlement: 0,
+        showroomSettlement: 0,
+        manual: 0,
+      },
+      periodInItemsCount: periodDetailsByBranch?.[branchKey]?.inItemsCount || 0,
+      periodInItems: periodDetailsByBranch?.[branchKey]?.inItems || [],
+      periodOutItemsCount: periodDetailsByBranch?.[branchKey]?.outItemsCount || 0,
+      periodOutItems: periodDetailsByBranch?.[branchKey]?.outItems || [],
     },
     operations: operationsPayload,
     operationsToday: operationsPayload,
@@ -935,6 +984,8 @@ async function getOwnerMetrics(req, res) {
         periodSalesRes,
         periodExpensesRes,
         periodCashInRes,
+        periodCashInItemsRes,
+        periodCashOutItemsRes,
         resolvedHeavy,
       ] = await Promise.all([
         pool.query(
@@ -1037,6 +1088,50 @@ async function getOwnerMetrics(req, res) {
           `,
           [dateRange.from, dateRange.to]
         ),
+        pool.query(
+          `
+          SELECT
+            id,
+            branch_id,
+            source_type,
+            CASE
+              WHEN source_type = 'invoice' THEN COALESCE(paid_amount, 0)
+              ELSE COALESCE(amount, 0)
+            END::numeric AS effective_amount,
+            customer_name,
+            description,
+            notes,
+            permission_number,
+            invoice_id,
+            TO_CHAR(COALESCE(transaction_date, created_at::date), 'YYYY-MM-DD') AS tx_date
+          FROM cash_in
+          WHERE COALESCE(transaction_date, created_at::date) >= $1::date
+            AND COALESCE(transaction_date, created_at::date) <= $2::date
+            AND (notes IS NULL OR notes NOT LIKE '%{{discount_diff}}%')
+          ORDER BY COALESCE(transaction_date, created_at::date) DESC, created_at DESC, id DESC
+          `,
+          [dateRange.from, dateRange.to]
+        ),
+        pool.query(
+          `
+          SELECT
+            id,
+            branch_id,
+            entry_type,
+            COALESCE(amount, 0)::numeric AS amount,
+            name,
+            reason,
+            notes,
+            permission_number,
+            invoice_id,
+            TO_CHAR(COALESCE(transaction_date, created_at::date), 'YYYY-MM-DD') AS tx_date
+          FROM cash_out
+          WHERE COALESCE(transaction_date, created_at::date) >= $1::date
+            AND COALESCE(transaction_date, created_at::date) <= $2::date
+          ORDER BY COALESCE(transaction_date, created_at::date) DESC, created_at DESC, id DESC
+          `,
+          [dateRange.from, dateRange.to]
+        ),
         isHistorical
           ? computeHeavyAggregatesAsOf(dateRange.to)
           : Promise.resolve(ownerHeavyCache.data || fallbackHeavy),
@@ -1128,14 +1223,91 @@ async function getOwnerMetrics(req, res) {
         }
       }
 
+      const makeInBreakdown = () => ({
+        invoices: 0,
+        customerPayments: 0,
+        warehouseSettlement: 0,
+        showroomSettlement: 0,
+        manual: 0,
+      });
+
+      const periodDetailsByBranch = {
+        "1": { inBreakdown: makeInBreakdown(), inItemsCount: 0, inItems: [], outItemsCount: 0, outItems: [] },
+        "2": { inBreakdown: makeInBreakdown(), inItemsCount: 0, inItems: [], outItemsCount: 0, outItems: [] },
+        all: { inBreakdown: makeInBreakdown(), inItemsCount: 0, inItems: [], outItemsCount: 0, outItems: [] },
+      };
+
+      const addInBreakdown = (bucket, sourceType, amt) => {
+        if (sourceType === "invoice") bucket.invoices += amt;
+        else if (sourceType === "customer_payment") bucket.customerPayments += amt;
+        else if (sourceType === "warehouse_settlement") bucket.warehouseSettlement += amt;
+        else if (sourceType === "showroom_settlement") bucket.showroomSettlement += amt;
+        else bucket.manual += amt;
+      };
+
+      for (const r of periodCashInItemsRes.rows) {
+        const bId = Number(r.branch_id);
+        const amt = Math.round(Number(r.effective_amount || 0) * 100) / 100;
+        if (!(amt > 0) || (bId !== 1 && bId !== 2)) continue;
+        const label = formatTreasuryInLabel(r);
+        const cleanNote = stripTreasuryMetaNotes(r.notes);
+        const item = {
+          id: r.id,
+          branchId: bId,
+          type: r.source_type || "manual",
+          amount: amt,
+          label,
+          note: cleanNote && cleanNote !== label ? cleanNote : null,
+          permissionNumber: r.permission_number || null,
+          invoiceId: r.invoice_id || null,
+          date: r.tx_date,
+        };
+        for (const key of [String(bId), "all"]) {
+          const target = periodDetailsByBranch[key];
+          addInBreakdown(target.inBreakdown, item.type, amt);
+          target.inItemsCount += 1;
+          if (target.inItems.length < 25) target.inItems.push(item);
+        }
+      }
+
+      for (const r of periodCashOutItemsRes.rows) {
+        const bId = Number(r.branch_id);
+        const amt = Math.round(Number(r.amount || 0) * 100) / 100;
+        if (!(amt > 0) || (bId !== 1 && bId !== 2)) continue;
+        const label = formatTreasuryOutLabel(r);
+        const cleanNote = stripTreasuryMetaNotes(r.notes);
+        const item = {
+          id: r.id,
+          branchId: bId,
+          type: r.entry_type || "expense",
+          amount: amt,
+          label,
+          note: cleanNote && cleanNote !== label && cleanNote !== String(r.reason || "").trim() ? cleanNote : null,
+          permissionNumber: r.permission_number || null,
+          date: r.tx_date,
+        };
+        for (const key of [String(bId), "all"]) {
+          const target = periodDetailsByBranch[key];
+          target.outItemsCount += 1;
+          if (target.outItems.length < 25) target.outItems.push(item);
+        }
+      }
+
+      for (const key of ["1", "2", "all"]) {
+        const ib = periodDetailsByBranch[key].inBreakdown;
+        for (const k of Object.keys(ib)) {
+          ib[k] = Math.round(ib[k] * 100) / 100;
+        }
+      }
+
       // Build ALL 3 branch views simultaneously for 0ms client-side switching!
       const isWholesaleCumulative = Boolean(
         dateRange.to && dateRange.to >= WHOLESALE_CUMULATIVE_START_DATE
       );
       pillarsByBranch = {
-        all: compileBranchPillars("all", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
-        "1": compileBranchPillars("1", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
-        "2": compileBranchPillars("2", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative),
+        all: compileBranchPillars("all", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative, periodDetailsByBranch),
+        "1": compileBranchPillars("1", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative, periodDetailsByBranch),
+        "2": compileBranchPillars("2", cashByBranch, periodSalesByBranch, periodExpensesByBranch, periodCashInByBranch, heavy, isWholesaleCumulative, periodDetailsByBranch),
       };
 
       // Cache in RAM (evict oldest if > 20 periods stored)
