@@ -695,6 +695,29 @@ ${paymentBlock}
 بالتوفيق دائماً، وفي انتظار التواصل لأي طلبيات قادمة! 🤝`,
 ];
 
+const WHOLESALE_SUPPLIER_PAYMENT_TEMPLATES = [
+  (displayName, paymentBlock) => `*آل عاشور عدس | قسم الجملة والمخزن* 🚚
+تحياتنا لكم يا ${displayName}، تم سداد دفعة نقدية لحسابكم بنجاح! 🤝
+
+${paymentBlock}
+
+شاكرين حسن تعاونكم الدائم معنا، ونتطلع لاستمرار العمل المثمر بيننا! 🌟`,
+
+  (displayName, paymentBlock) => `*آل عاشور عدس | قسم الجملة والمخزن* 💐
+أهلاً بكم يا ${displayName}، نحيطكم علماً بأنه تم صرف وقيد دفعة لحسابكم بنجاح ✅
+
+${paymentBlock}
+
+مع خالص التحية والتقدير لتعاملكم الراقي معنا! ✨`,
+
+  (displayName, paymentBlock) => `*آل عاشور عدس | قسم الجملة والمخزن* 📋
+تحياتنا يا ${displayName}، إليكم بيان سداد دفعة المورد وتحديث رصيد الحساب:
+
+${paymentBlock}
+
+بالتوفيق دائماً، وفي انتظار التواصل لأي طلبيات قادمة! 🤝`,
+];
+
 function buildSupplierPaymentBlock({
   cashOutId,
   permissionNumber,
@@ -781,11 +804,15 @@ function buildSupplierPaymentMessage({
     currency,
   });
 
+  const isWholesale = Number(branchId) === 2;
+  const poolTemplates = isWholesale
+    ? WHOLESALE_SUPPLIER_PAYMENT_TEMPLATES
+    : SUPPLIER_PAYMENT_TEMPLATES;
   const selectedIndex =
-    templateIndex !== null && templateIndex >= 0 && templateIndex < SUPPLIER_PAYMENT_TEMPLATES.length
+    templateIndex !== null && templateIndex >= 0 && templateIndex < poolTemplates.length
       ? templateIndex
-      : Math.floor(Math.random() * SUPPLIER_PAYMENT_TEMPLATES.length);
-  const selectedTemplate = SUPPLIER_PAYMENT_TEMPLATES[selectedIndex];
+      : Math.floor(Math.random() * poolTemplates.length);
+  const selectedTemplate = poolTemplates[selectedIndex];
 
   return {
     voucherNumber: permissionNumber ? `SUP-${permissionNumber}` : `SUP-${cashOutId}`,
@@ -1811,8 +1838,8 @@ async function dispatchSupplierPaymentWhatsApp({
     return { success: false, reason: 'not_supplier_payment', error: 'هذا القيد ليس سداد دفعة مورد' };
   }
 
-  if (Number(targetBranchId) !== 1) {
-    return { success: false, reason: 'retail_only', error: 'إرسال رسائل سداد الموردين مفعّل لفرع المعرض (القطاعي) فقط' };
+  if (Number(targetBranchId) !== 1 && Number(targetBranchId) !== 2) {
+    return { success: false, reason: 'invalid_branch', error: 'فرع غير مدعوم لإرسال رسائل سداد الموردين' };
   }
 
   const cleanPhone = await resolveSupplierPhone({
@@ -1878,7 +1905,10 @@ async function dispatchSupplierPaymentWhatsApp({
     currency,
   });
 
-  const senderStoreName = QUAZLINK_CONFIG.storeName;
+  const senderStoreName =
+    Number(targetBranchId) === 2
+      ? 'معرض آل عاشور عدس - كبار العملاء والتوزيع'
+      : QUAZLINK_CONFIG.storeName;
   const formattedPaid = formatAmount(targetAmount);
 
   console.log(

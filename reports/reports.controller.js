@@ -1731,7 +1731,8 @@ exports.getCustomerDebtDetails = async (req, res) => {
         i.remaining_amount,
         ${prevBalanceCol},
         ${additionalAmountCol},
-        to_char(i.created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at
+        to_char(i.created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+        NULL::varchar AS whatsapp_status
       FROM invoices i
       ${invoiceWhere}
 
@@ -1749,7 +1750,8 @@ exports.getCustomerDebtDetails = async (req, res) => {
         0 AS remaining_amount,
         0 AS previous_balance,
         0 AS additional_amount,
-        to_char(cp.created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at
+        to_char(cp.created_at, 'YYYY-MM-DD HH24:MI:SS') AS created_at,
+        cp.whatsapp_status
       FROM cash_in cp
       ${paymentWhere}
 

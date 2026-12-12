@@ -13157,8 +13157,8 @@ app.post("/cash/out", authMiddleware, async (req, res) => {
       permission_number: result.rows[0].permission_number,
     });
 
-    // 📲 Auto-send WhatsApp supplier payment receipt for Retail Showroom (Branch 1)
-    if (Number(branch_id) === 1 && safeEntryType === "supplier_payment" && supplier_id && req.body?.send_whatsapp !== false) {
+    // 📲 Auto-send WhatsApp supplier payment receipt for Retail (Branch 1) & Wholesale (Branch 2)
+    if ((Number(branch_id) === 1 || Number(branch_id) === 2) && safeEntryType === "supplier_payment" && supplier_id && req.body?.send_whatsapp !== false) {
       const bodyPrev = req.body?.previous_balance;
       const bodyRem = req.body?.remaining_balance;
       const hasPrev = bodyPrev !== undefined && bodyPrev !== null && Number.isFinite(Number(bodyPrev));
@@ -13211,10 +13211,10 @@ app.post("/cash/out/:id/send-whatsapp", authMiddleware, async (req, res) => {
     }
 
     const row = rowRes.rows[0];
-    if (Number(row.branch_id) !== 1) {
-      return res.status(400).json({ error: "إرسال رسائل سداد الموردين مفعّل لفرع المعرض (القطاعي) فقط" });
+    if (Number(row.branch_id) !== 1 && Number(row.branch_id) !== 2) {
+      return res.status(400).json({ error: "فرع غير مدعوم لإرسال رسائل سداد الموردين" });
     }
-    if (Number(req.user.branch_id) !== 1 && req.user.role !== "admin") {
+    if (Number(row.branch_id) !== Number(req.user.branch_id) && req.user.role !== "admin") {
       return res.status(403).json({ error: "غير مصرح بإرسال هذا السند" });
     }
     if (row.entry_type !== "supplier_payment" || !row.supplier_id) {
@@ -13241,7 +13241,7 @@ app.post("/cash/out/:id/send-whatsapp", authMiddleware, async (req, res) => {
     });
 
     if (!result.success) {
-      const statusCode = ["no_valid_phone", "not_supplier_payment", "retail_only"].includes(result.reason) ? 400 : 502;
+      const statusCode = ["no_valid_phone", "not_supplier_payment", "retail_only", "invalid_branch"].includes(result.reason) ? 400 : 502;
       return res.status(statusCode).json({
         success: false,
         error: result.error || "فشل إرسال إشعار الواتساب عبر QuazLink",
