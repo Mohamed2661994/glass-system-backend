@@ -939,7 +939,7 @@ exports.deleteDebt = async (req, res) => {
 // 6.5 Update Single Installment
 exports.updateInstallment = async (req, res) => {
   const { id } = req.params;
-  const { due_date, amount, paid_amount, payment_method, notes } = req.body;
+  const { due_date, amount, paid_amount, payment_method, notes, sync_total } = req.body;
 
   const client = await pool.connect().catch(() => null);
   if (client) {
@@ -1027,18 +1027,19 @@ exports.updateInstallment = async (req, res) => {
       // Recalculate parent debt
       const debtId = current.debt_id;
       const sumRes = await client.query(
-        `SELECT COALESCE(SUM(paid_amount), 0) as total_paid FROM debt_installments WHERE debt_id = $1`,
+        `SELECT COALESCE(SUM(paid_amount), 0) as total_paid, COALESCE(SUM(amount), 0) as sum_amount FROM debt_installments WHERE debt_id = $1`,
         [debtId]
       );
       const totalPaid = Number(sumRes.rows[0].total_paid);
+      const sumAmount = Number(sumRes.rows[0].sum_amount);
       const debtRes = await client.query(`SELECT total_amount FROM external_debts WHERE id = $1`, [debtId]);
-      const totalAmount = Number(debtRes.rows[0]?.total_amount || 0);
-      const remainingAmount = Math.max(0, totalAmount - totalPaid);
+      const totalAmount = sync_total === true ? Math.round(sumAmount * 100) / 100 : Number(debtRes.rows[0]?.total_amount || 0);
+      const remainingAmount = Math.max(0, Math.round((totalAmount - totalPaid) * 100) / 100);
       const debtStatus = remainingAmount <= 0 ? "completed" : "active";
 
       await client.query(
-        `UPDATE external_debts SET paid_amount = $1, remaining_amount = $2, status = $3, updated_at = NOW() WHERE id = $4`,
-        [totalPaid, remainingAmount, debtStatus, debtId]
+        `UPDATE external_debts SET total_amount = $1, paid_amount = $2, remaining_amount = $3, status = $4, updated_at = NOW() WHERE id = $5`,
+        [totalAmount, totalPaid, remainingAmount, debtStatus, debtId]
       );
 
       await client.query("COMMIT");
@@ -1073,6 +1074,9 @@ exports.updateInstallment = async (req, res) => {
     if (parentDebt) {
       const allInsts = store.installments.filter(i => i.debt_id === parentDebt.id);
       const sumPaid = allInsts.reduce((sum, i) => sum + Number(i.paid_amount || 0), 0);
+      if (sync_total === true) {
+        parentDebt.total_amount = Math.round(allInsts.reduce((sum, i) => sum + Number(i.amount || 0), 0) * 100) / 100;
+      }
       parentDebt.paid_amount = sumPaid;
       parentDebt.remaining_amount = Math.max(0, Number(parentDebt.total_amount) - sumPaid);
       parentDebt.status = parentDebt.remaining_amount <= 0 ? "completed" : "active";
@@ -1835,6 +1839,236 @@ exports.revertDebtPaymentFromCashOut = async ({ client = pool, cashOutId }) => {
     }
   } catch (err) {
     console.error('Error in revertDebtPaymentFromCashOut:', err);
+  }
+};
+
+// 13. Bulk Update Per-Month Installment Schedule / Targets (Zero Treasury / cash_out Impact)
+exports.updateDebtInstallmentsSchedule = async (req, res) => {
+  const rawId = String(req.params.id || "").trim();
+  const debtId = Number(rawId);
+  if (!/^\d+$/.test(rawId) || !Number.isSafeInteger(debtId) || debtId <= 0) {
+    return res.status(400).json({ error: "معرف المديونية غير صالح" });
+  }
+
+  const { installments, sync_total = false } = req.body || {};
+  if (!Array.isArray(installments) || installments.length === 0) {
+    return res.status(400).json({ error: "يجب إرسال جدول أقساط صحيح (غير فارغ)" });
+  }
+
+  for (let i = 0; i < installments.length; i++) {
+    const row = installments[i];
+    const amt = Number(row?.amount);
+    const dueDate = String(row?.due_date || "").trim();
+    if (!dueDate) {
+      return res.status(400).json({ error: `يرجى تحديد تاريخ الاستحقاق للقسط رقم ${i + 1}` });
+    }
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return res.status(400).json({ error: `قيمة التارجت للقسط رقم ${i + 1} يجب أن تكون أكبر من صفر` });
+    }
+  }
+
+  const client = await pool.connect().catch(() => null);
+
+  if (client) {
+    let txStarted = false;
+    try {
+      await client.query("BEGIN");
+      txStarted = true;
+
+      const debtRes = await client.query(
+        `SELECT * FROM external_debts WHERE id = $1 FOR UPDATE`,
+        [debtId]
+      );
+      if (debtRes.rows.length === 0) {
+        await client.query("ROLLBACK");
+        txStarted = false;
+        return res.status(404).json({ error: "المديونية غير موجودة" });
+      }
+      const debt = debtRes.rows[0];
+
+      const existingRes = await client.query(
+        `SELECT * FROM debt_installments WHERE debt_id = $1 ORDER BY installment_number ASC FOR UPDATE`,
+        [debtId]
+      );
+      const existingById = new Map();
+      let maxInstNumber = 0;
+      for (const r of existingRes.rows) {
+        existingById.set(Number(r.id), r);
+        if (Number(r.installment_number || 0) > maxInstNumber) {
+          maxInstNumber = Number(r.installment_number || 0);
+        }
+      }
+
+      for (const row of installments) {
+        const instId = Number(row?.id || 0);
+        const newAmt = Math.round(Number(row.amount) * 100) / 100;
+        const dueDate = String(row.due_date).trim().split("T")[0];
+        const noteVal = row?.notes !== undefined ? String(row.notes) : null;
+
+        if (instId > 0 && existingById.has(instId)) {
+          const existing = existingById.get(instId);
+          const paid = Number(existing.paid_amount || 0);
+          const newStatus = paid >= newAmt ? "paid" : paid > 0 ? "partially_paid" : "pending";
+          await client.query(
+            `UPDATE debt_installments
+             SET due_date = $1,
+                 amount = $2,
+                 status = $3,
+                 notes = COALESCE($4, notes),
+                 updated_at = NOW()
+             WHERE id = $5 AND debt_id = $6`,
+            [dueDate, newAmt, newStatus, noteVal, instId, debtId]
+          );
+        } else {
+          maxInstNumber += 1;
+          await client.query(
+            `INSERT INTO debt_installments (
+               debt_id, installment_number, due_date, amount, paid_amount, status, payment_method, source_type, notes
+             ) VALUES ($1, $2, $3, $4, 0, 'pending', 'كاش', 'personal', $5)`,
+            [debtId, maxInstNumber, dueDate, newAmt, noteVal || ""]
+          );
+        }
+      }
+
+      const aggRes = await client.query(
+        `SELECT COUNT(*)::int AS cnt,
+                COALESCE(SUM(amount), 0) AS sum_amount,
+                COALESCE(SUM(paid_amount), 0) AS sum_paid
+         FROM debt_installments
+         WHERE debt_id = $1`,
+        [debtId]
+      );
+      const cnt = Number(aggRes.rows[0]?.cnt || 1);
+      const sumAmount = Math.round(Number(aggRes.rows[0]?.sum_amount || 0) * 100) / 100;
+      const sumPaid = Math.round(Number(aggRes.rows[0]?.sum_paid || 0) * 100) / 100;
+
+      const newTotal = sync_total
+        ? sumAmount
+        : Math.round(Number(debt.total_amount || 0) * 100) / 100;
+
+      if (sync_total && newTotal < sumPaid) {
+        await client.query("ROLLBACK");
+        txStarted = false;
+        return res.status(400).json({
+          error: `مجموع الأقساط (${sumAmount.toLocaleString()} ج) لا يمكن أن يكون أقل من المسدد بالفعل (${sumPaid.toLocaleString()} ج)`,
+        });
+      }
+
+      const remainingAmount = Math.max(0, Math.round((newTotal - sumPaid) * 100) / 100);
+      const avgInstAmount = Math.round((newTotal / Math.max(1, cnt)) * 100) / 100;
+      const debtStatus = remainingAmount <= 0 ? "completed" : "active";
+
+      await client.query(
+        `UPDATE external_debts
+         SET total_amount = $1,
+             paid_amount = $2,
+             remaining_amount = $3,
+             installment_count = $4,
+             installment_amount = $5,
+             status = $6,
+             updated_at = NOW()
+         WHERE id = $7`,
+        [newTotal, sumPaid, remainingAmount, cnt, avgInstAmount, debtStatus, debtId]
+      );
+
+      await client.query("COMMIT");
+      txStarted = false;
+      return res.json({
+        success: true,
+        message: "تم تحديث جدول تارجت الأقساط بنجاح (بدون تأثير على الخزينة)",
+        total_amount: newTotal,
+        sum_installments: sumAmount,
+        paid_amount: sumPaid,
+        remaining_amount: remainingAmount,
+      });
+    } catch (err) {
+      if (txStarted) await client.query("ROLLBACK").catch(() => {});
+      return res.status(500).json({ error: err.message });
+    } finally {
+      client.release();
+    }
+  } else {
+    const store = getLocalStore();
+    const debt = store.debts.find((d) => d.id === debtId);
+    if (!debt) return res.status(404).json({ error: "المديونية غير موجودة" });
+
+    const debtInsts = store.installments.filter((i) => i.debt_id === debtId);
+    let maxInstNumber = debtInsts.reduce(
+      (max, i) => Math.max(max, Number(i.installment_number || 0)),
+      0
+    );
+    let nextInstId =
+      store.installments.length > 0
+        ? Math.max(...store.installments.map((i) => Number(i.id || 0))) + 1
+        : 1;
+
+    for (const row of installments) {
+      const instId = Number(row?.id || 0);
+      const newAmt = Math.round(Number(row.amount) * 100) / 100;
+      const dueDate = String(row.due_date).trim().split("T")[0];
+      const existing = instId > 0 ? debtInsts.find((i) => i.id === instId) : null;
+      if (existing) {
+        const paid = Number(existing.paid_amount || 0);
+        existing.due_date = dueDate;
+        existing.amount = newAmt;
+        existing.status = paid >= newAmt ? "paid" : paid > 0 ? "partially_paid" : "pending";
+        if (row?.notes !== undefined) existing.notes = String(row.notes);
+        existing.updated_at = new Date().toISOString();
+      } else {
+        maxInstNumber += 1;
+        store.installments.push({
+          id: nextInstId++,
+          debt_id: debtId,
+          installment_number: maxInstNumber,
+          due_date: dueDate,
+          amount: newAmt,
+          paid_amount: 0,
+          paid_at: null,
+          status: "pending",
+          payment_method: "كاش",
+          source_type: "personal",
+          notes: row?.notes ? String(row.notes) : "",
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+      }
+    }
+
+    const updatedInsts = store.installments.filter((i) => i.debt_id === debtId);
+    const sumAmount = Math.round(
+      updatedInsts.reduce((s, i) => s + Number(i.amount || 0), 0) * 100
+    ) / 100;
+    const sumPaid = Math.round(
+      updatedInsts.reduce((s, i) => s + Number(i.paid_amount || 0), 0) * 100
+    ) / 100;
+    const newTotal = sync_total
+      ? sumAmount
+      : Math.round(Number(debt.total_amount || 0) * 100) / 100;
+
+    if (sync_total && newTotal < sumPaid) {
+      return res.status(400).json({
+        error: `مجموع الأقساط (${sumAmount.toLocaleString()} ج) لا يمكن أن يكون أقل من المسدد بالفعل (${sumPaid.toLocaleString()} ج)`,
+      });
+    }
+
+    debt.total_amount = newTotal;
+    debt.paid_amount = sumPaid;
+    debt.remaining_amount = Math.max(0, Math.round((newTotal - sumPaid) * 100) / 100);
+    debt.installment_count = updatedInsts.length;
+    debt.installment_amount =
+      Math.round((newTotal / Math.max(1, updatedInsts.length)) * 100) / 100;
+    debt.status = debt.remaining_amount <= 0 ? "completed" : "active";
+    debt.updated_at = new Date().toISOString();
+
+    saveLocalStore(store);
+    return res.json({
+      success: true,
+      message: "تم تحديث جدول تارجت الأقساط بنجاح (بدون تأثير على الخزينة)",
+      total_amount: newTotal,
+      sum_installments: sumAmount,
+      paid_amount: sumPaid,
+      remaining_amount: debt.remaining_amount,
+    });
   }
 };
 

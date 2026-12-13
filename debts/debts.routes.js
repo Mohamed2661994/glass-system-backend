@@ -108,6 +108,7 @@ router.post("/investors/:id/withdraw", capitalInvestorsController.withdrawPrinci
 router.get("/", controller.getDebts);
 router.post("/", controller.createDebt);
 router.get("/:id", controller.getDebtById);
+router.put("/:id/installments/schedule", controller.updateDebtInstallmentsSchedule);
 router.put("/:id", controller.updateDebt);
 router.delete("/:id", controller.deleteDebt);
 
