@@ -3261,6 +3261,10 @@ async function normalizeInvoiceItemsForStorage(
       itemTotal: price * quantity - discount * quantity,
       costPrice,
       isClearance,
+      notes:
+        invoiceType === "wholesale"
+          ? String(item?.notes ?? "").trim() || null
+          : null,
     });
   }
 
@@ -3292,7 +3296,7 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
 
   for (const item of normalizedItems) {
     itemValues.push(
-      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
+      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
     );
     itemParams.push(
       invoiceId,
@@ -3311,12 +3315,13 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
       item.clearance_original_price ?? null,
       Number(item.clearance_commission || 0),
       Boolean(item.clearance_no_return),
+      item.notes || null,
     );
   }
 
   await client.query(
     `INSERT INTO invoice_items
-      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return)
+      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return, notes)
      VALUES ${itemValues.join(",")}`,
     itemParams,
   );
@@ -3406,6 +3411,7 @@ function buildInvoiceItemStructureSnapshot(item) {
     quantity: Number(item?.quantity || 0),
     discount: Number(item?.discount || 0),
     is_return: Boolean(item?.itemIsReturn ?? item?.is_return),
+    notes: String(item?.notes || "").trim(),
   };
 }
 
@@ -3426,7 +3432,8 @@ function compareInvoiceItemStructure(a, b) {
     a.price - b.price ||
     a.quantity - b.quantity ||
     a.discount - b.discount ||
-    Number(a.is_return) - Number(b.is_return)
+    Number(a.is_return) - Number(b.is_return) ||
+    a.notes.localeCompare(b.notes)
   );
 }
 
@@ -3453,7 +3460,8 @@ async function invoiceItemsHaveStructuralChanges(
       price,
       quantity,
       discount,
-      is_return
+      is_return,
+      COALESCE(notes, '') AS notes
     FROM invoice_items
     WHERE invoice_id = $1
     `,
@@ -3483,7 +3491,8 @@ async function invoiceItemsHaveStructuralChanges(
       currentItem.price !== incomingItem.price ||
       currentItem.quantity !== incomingItem.quantity ||
       currentItem.discount !== incomingItem.discount ||
-      currentItem.is_return !== incomingItem.is_return
+      currentItem.is_return !== incomingItem.is_return ||
+      currentItem.notes !== incomingItem.notes
     ) {
       return true;
     }
@@ -7541,6 +7550,7 @@ app.get("/invoices/daily-print-batch", authMiddleware, async (req, res) => {
           COALESCE(ii.variant_id, 0) AS variant_id,
           COALESCE(ii.is_return, false) AS is_return,
           COALESCE(ii.is_clearance, false) AS is_clearance,
+          ii.notes,
           p.manufacturer
         FROM invoice_items ii
         JOIN target_invoices ti ON ti.id = ii.invoice_id
@@ -7585,6 +7595,7 @@ app.get("/invoices/daily-print-batch", authMiddleware, async (req, res) => {
                 'variant_id', il.variant_id,
                 'is_return', il.is_return,
                 'is_clearance', il.is_clearance,
+                'notes', il.notes,
                 'manufacturer', il.manufacturer
               )
               ORDER BY il._line_id
@@ -7666,6 +7677,7 @@ app.get("/invoices/:id/edit", async (req, res) => {
           COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
           co.offer_type AS clearance_offer_type,
           NULLIF((co.bundle_config->>'trigger_product_id'), '')::int AS clearance_trigger_product_id,
+          ii.notes,
           p.manufacturer,
           CASE WHEN (SELECT is_admin FROM viewer) THEN ii.cost_price ELSE NULL END AS cost_price
         FROM invoice_items ii
@@ -7696,6 +7708,7 @@ app.get("/invoices/:id/edit", async (req, res) => {
               'clearance_no_return', il.clearance_no_return,
               'clearance_offer_type', il.clearance_offer_type,
               'clearance_trigger_product_id', il.clearance_trigger_product_id,
+              'notes', il.notes,
               'manufacturer', il.manufacturer,
               'cost_price', il.cost_price
             )
@@ -7841,6 +7854,7 @@ app.get("/invoices/:id", async (req, res) => {
           COALESCE(ii.clearance_no_return, false) AS clearance_no_return,
           co.offer_type AS clearance_offer_type,
           NULLIF((co.bundle_config->>'trigger_product_id'), '')::int AS clearance_trigger_product_id,
+          ii.notes,
           p.manufacturer
         FROM invoice_items ii
         LEFT JOIN products p ON p.id = ii.product_id
@@ -7873,6 +7887,7 @@ app.get("/invoices/:id", async (req, res) => {
               'clearance_no_return', il.clearance_no_return,
               'clearance_offer_type', il.clearance_offer_type,
               'clearance_trigger_product_id', il.clearance_trigger_product_id,
+              'notes', il.notes,
               'manufacturer', il.manufacturer
             )
             ORDER BY il._line_id
@@ -8572,6 +8587,14 @@ SET
   }
 });
 
+const escapeHtmlInline = (val) =>
+  String(val || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+
 app.get("/invoices/:id/pdf", async (req, res) => {
   const invoiceId = req.params.id;
 
@@ -8699,11 +8722,15 @@ ${items
     const packText = it.package
       ? it.package.replace(/كرتونة\s*/g, "").trim()
       : "-";
+    const itemNoteHtml =
+      invoice.invoice_type === "wholesale" && it.notes && String(it.notes).trim()
+        ? `<div style="font-size:10px;color:#555;margin-top:2px;">النقشة / اللون: ${escapeHtmlInline(String(it.notes).trim())}</div>`
+        : "";
 
     return `
 <tr>
   <td>${i + 1}</td>
-  <td class="name">${productName}</td>
+  <td class="name">${productName}${itemNoteHtml}</td>
   <td>${packText}</td>
   <td>${it.quantity}</td>
   <td>${calcUnitPrice(it).toFixed(2)}</td>
@@ -8852,11 +8879,17 @@ app.get("/invoices/:id/print", async (req, res) => {
           ? it.package.replace(/كرتونة\s*/g, "").trim()
           : "";
 
+        const itemNoteHtml =
+          invoice.invoice_type === "wholesale" && it.notes && String(it.notes).trim()
+            ? `<div style="font-size:10px;color:#555;margin-top:2px;">النقشة / اللون: ${escapeHtmlInline(String(it.notes).trim())}</div>`
+            : "";
+
         const name = `
           ${it.product_name}
           ${it.manufacturer ? " - " + it.manufacturer : ""}
           ${pack ? " (" + pack + ")" : ""}
           ${it.is_return ? ' <span style="color:red;font-weight:bold">(مرتجع)</span>' : ""}
+          ${itemNoteHtml}
         `;
 
         return `
