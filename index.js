@@ -1738,6 +1738,15 @@ clearanceService.ensureClearanceOffersSchema(pool).catch((e) => {
   console.error("❌ clearance schema init error:", e.message);
 });
 
+const stockReservationsService = require("./stock-reservations/stockReservations.service");
+const { createStockReservationsRouter } = require("./stock-reservations/stockReservations.routes");
+const stockReservationsRouter = createStockReservationsRouter({ authMiddleware });
+app.use("/api/stock-reservations", stockReservationsRouter);
+app.use("/stock-reservations", stockReservationsRouter);
+stockReservationsService.ensureStockReservationsSchema(pool).catch((e) => {
+  console.error("❌ stock_reservations schema init error:", e.message);
+});
+
 if (process.env.GLASS_LOCAL_MIRROR === "1") {
   app.post("/__mirror/invalidate-cache", (_req, res) => {
     try {
@@ -5994,6 +6003,24 @@ VALUES
       );
     }
 
+    let reservationConsumeResult = { consumedCount: 0, consumedQty: 0 };
+    if (
+      movement_type === "sale" &&
+      Array.isArray(req.body.reservation_actions) &&
+      req.body.reservation_actions.length > 0
+    ) {
+      reservationConsumeResult =
+        await stockReservationsService.applyInvoiceReservationConsumption(client, {
+          warehouseId,
+          invoiceId,
+          customerId,
+          customerName: resolvedCustomerName,
+          items: normalizedItems,
+          reservationActions: req.body.reservation_actions,
+          user: req.user,
+        });
+    }
+
     // 🚀 Batch INSERT for stock_movements
     if (stockMovementsToInsert.length > 0) {
       const smValues = [];
@@ -6130,6 +6157,26 @@ VALUES
     await enqueueInvoiceAggregateSync(client, invoiceId, "upsert");
 
     await client.query("COMMIT");
+
+    if (reservationConsumeResult.consumedCount > 0) {
+      const broadcast = req.app?.get("broadcastRealtime");
+      if (typeof broadcast === "function") {
+        broadcast("data:stock-reservations", {
+          action: "invoice_consumed",
+          invoice_id: invoiceId,
+          warehouse_id: warehouseId,
+          ts: Date.now(),
+        });
+      }
+      const io = req.app?.get("io");
+      if (io) {
+        io.emit("stock_reservations_updated", {
+          action: "invoice_consumed",
+          invoice_id: invoiceId,
+          warehouse_id: warehouseId,
+        });
+      }
+    }
 
     if (cashOutSync.action === "inserted") {
       const broadcast = req.app?.get("broadcastRealtime");
@@ -6523,6 +6570,24 @@ app.post("/invoices/retail", async (req, res) => {
       );
     }
 
+    let retailReservationConsumeResult = { consumedCount: 0, consumedQty: 0 };
+    if (
+      movement_type === "sale" &&
+      Array.isArray(req.body.reservation_actions) &&
+      req.body.reservation_actions.length > 0
+    ) {
+      retailReservationConsumeResult =
+        await stockReservationsService.applyInvoiceReservationConsumption(client, {
+          warehouseId,
+          invoiceId,
+          customerId,
+          customerName: resolvedCustomerName,
+          items: normalizedItems,
+          reservationActions: req.body.reservation_actions,
+          user: req.user,
+        });
+    }
+
     // 🚀 Batch INSERT for stock_movements
     if (retailStockMovementsToInsert.length > 0) {
       const smValues = [];
@@ -6603,6 +6668,26 @@ app.post("/invoices/retail", async (req, res) => {
     await enqueueInvoiceAggregateSync(client, invoiceId, "upsert");
 
     await client.query("COMMIT");
+
+    if (retailReservationConsumeResult.consumedCount > 0) {
+      const broadcast = req.app?.get("broadcastRealtime");
+      if (typeof broadcast === "function") {
+        broadcast("data:stock-reservations", {
+          action: "invoice_consumed",
+          invoice_id: invoiceId,
+          warehouse_id: warehouseId,
+          ts: Date.now(),
+        });
+      }
+      const io = req.app?.get("io");
+      if (io) {
+        io.emit("stock_reservations_updated", {
+          action: "invoice_consumed",
+          invoice_id: invoiceId,
+          warehouse_id: warehouseId,
+        });
+      }
+    }
 
     if (cashOutSync.action === "inserted") {
       const broadcast = req.app?.get("broadcastRealtime");
