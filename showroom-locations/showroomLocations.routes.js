@@ -80,6 +80,29 @@ function createShowroomLocationsRouter({ authMiddleware }) {
     }
   });
 
+  router.get("/audit", async (_req, res) => {
+    try {
+      const data = await showroomLocationsService.getInventoryAuditComparison(pool);
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      console.error("SHOWROOM LOCATIONS AUDIT ERROR:", err);
+      res.status(err.status || 500).json({ error: err.message || "فشل تحميل مقارنة الجرد" });
+    }
+  });
+
+  router.post("/mark-printed", async (req, res) => {
+    try {
+      const data = await showroomLocationsService.markSlotsPrinted(pool, {
+        ids: req.body?.ids,
+      });
+      emitLocationsUpdated(req, { action: "printed", ids: req.body?.ids });
+      res.json({ ok: true, ...data });
+    } catch (err) {
+      console.error("SHOWROOM LOCATIONS MARK-PRINTED ERROR:", err);
+      res.status(err.status || 500).json({ error: err.message || "فشل تسجيل طباعة الاستيكرات" });
+    }
+  });
+
   router.post("/assign", async (req, res) => {
     try {
       const result = await showroomLocationsService.assignProductToColumn(pool, {
@@ -88,6 +111,7 @@ function createShowroomLocationsRouter({ authMiddleware }) {
         product_id: req.body?.product_id,
         slot_number: req.body?.slot_number || null,
         pattern_label: req.body?.pattern_label || null,
+        counted_qty: req.body?.counted_qty,
         notes: req.body?.notes || null,
         user: req.user || null,
       });
@@ -145,6 +169,7 @@ function createShowroomLocationsRouter({ authMiddleware }) {
       const item = await showroomLocationsService.updateLocationItem(pool, {
         id: req.params.id,
         pattern_label: req.body?.pattern_label,
+        counted_qty: req.body?.counted_qty,
         notes: req.body?.notes,
       });
       emitLocationsUpdated(req, { action: "updated", id: Number(req.params.id) });

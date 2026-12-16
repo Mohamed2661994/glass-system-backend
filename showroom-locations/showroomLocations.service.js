@@ -60,6 +60,9 @@ function formatLocationRow(row, otherLocations = []) {
     retail_package: row.retail_package || null,
     retail_price: row.retail_price != null ? Number(row.retail_price) : null,
     showroom_stock: row.showroom_stock != null ? Number(row.showroom_stock) : 0,
+    counted_qty: row.counted_qty != null ? Number(row.counted_qty) : 1,
+    printed_count: row.printed_count != null ? Number(row.printed_count) : 0,
+    last_printed_at: row.last_printed_at || null,
     notes: row.notes || null,
     created_by: row.created_by != null ? Number(row.created_by) : null,
     created_by_name: row.created_by_name || null,
@@ -100,6 +103,15 @@ async function ensureShowroomLocationsSchema(pool) {
 
       ALTER TABLE showroom_product_locations
         ADD COLUMN IF NOT EXISTS pattern_label VARCHAR(80);
+
+      ALTER TABLE showroom_product_locations
+        ADD COLUMN IF NOT EXISTS counted_qty INTEGER NOT NULL DEFAULT 1;
+
+      ALTER TABLE showroom_product_locations
+        ADD COLUMN IF NOT EXISTS printed_count INTEGER NOT NULL DEFAULT 0;
+
+      ALTER TABLE showroom_product_locations
+        ADD COLUMN IF NOT EXISTS last_printed_at TIMESTAMP;
 
       CREATE UNIQUE INDEX IF NOT EXISTS idx_showroom_loc_unique_slot
         ON showroom_product_locations (branch_id, zone_code, column_number, slot_number);
@@ -229,7 +241,10 @@ async function getZonesWithStats(pool) {
     ),
     pool.query(
       `SELECT COUNT(*)::int AS total_assignments,
-              COUNT(DISTINCT product_id)::int AS total_products
+              COUNT(DISTINCT product_id)::int AS total_products,
+              COALESCE(SUM(COALESCE(counted_qty, 1)), 0)::int AS total_counted_qty,
+              COUNT(*) FILTER (WHERE COALESCE(printed_count, 0) > 0)::int AS printed_slots,
+              COALESCE(SUM(COALESCE(printed_count, 0)), 0)::int AS total_prints
        FROM showroom_product_locations
        WHERE branch_id = 1`,
     ),
@@ -263,6 +278,9 @@ async function getZonesWithStats(pool) {
     zones,
     total_assignments: Number(totalsRes.rows[0]?.total_assignments || 0),
     total_products: Number(totalsRes.rows[0]?.total_products || 0),
+    total_counted_qty: Number(totalsRes.rows[0]?.total_counted_qty || 0),
+    printed_slots: Number(totalsRes.rows[0]?.printed_slots || 0),
+    total_prints: Number(totalsRes.rows[0]?.total_prints || 0),
   };
 }
 
@@ -374,13 +392,15 @@ async function getColumnItems(pool, { zone_code, column_number }) {
 
 async function assignProductToColumn(
   pool,
-  { zone_code, column_number, product_id, slot_number = null, pattern_label = null, notes = null, user = null },
+  { zone_code, column_number, product_id, slot_number = null, pattern_label = null, counted_qty = 1, notes = null, user = null },
 ) {
   await ensureShowroomLocationsSchema(pool);
   const z = normalizeZoneCode(zone_code);
   const col = parsePositiveInt(column_number);
   const pid = parsePositiveInt(product_id);
   const cleanPattern = typeof pattern_label === "string" ? pattern_label.trim().slice(0, 80) || null : null;
+  const parsedCounted = Number(counted_qty);
+  const finalCountedQty = Number.isInteger(parsedCounted) && parsedCounted >= 0 && parsedCounted <= 100000 ? parsedCounted : 1;
   if (!z || !col || col > 99 || !pid) {
     const err = new Error("بيانات المنطقة والعمود والصنف مطلوبة");
     err.status = 400;
@@ -457,11 +477,11 @@ async function assignProductToColumn(
     const ins = await client.query(
       `
       INSERT INTO showroom_product_locations
-        (branch_id, zone_code, column_number, slot_number, product_id, pattern_label, notes, created_by, created_by_name)
-      VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
+        (branch_id, zone_code, column_number, slot_number, product_id, pattern_label, counted_qty, notes, created_by, created_by_name)
+      VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8, $9)
       RETURNING id
       `,
-      [z, col, assignedSlot, pid, cleanPattern, cleanNotes, user?.id || null, user?.username || null],
+      [z, col, assignedSlot, pid, cleanPattern, finalCountedQty, cleanNotes, user?.id || null, user?.username || null],
     );
 
     const item = await fetchEnrichedItemById(client, ins.rows[0].id);
@@ -480,7 +500,7 @@ async function assignProductToColumn(
   }
 }
 
-async function updateLocationItem(pool, { id, pattern_label, notes }) {
+async function updateLocationItem(pool, { id, pattern_label, notes, counted_qty }) {
   await ensureShowroomLocationsSchema(pool);
   const locId = parsePositiveInt(id);
   if (!locId) {
@@ -499,6 +519,16 @@ async function updateLocationItem(pool, { id, pattern_label, notes }) {
         : null;
     params.push(cleanPattern);
     sets.push(`pattern_label = $${params.length}`);
+  }
+  if (counted_qty !== undefined) {
+    const q = Number(counted_qty);
+    if (!Number.isInteger(q) || q < 0 || q > 100000) {
+      const err = new Error("الكمية لازم تكون رقم صحيح غير سالب");
+      err.status = 400;
+      throw err;
+    }
+    params.push(q);
+    sets.push(`counted_qty = $${params.length}`);
   }
   if (notes !== undefined) {
     const cleanNotes = typeof notes === "string" ? notes.trim() || null : null;
@@ -790,6 +820,239 @@ async function searchLocations(pool, { q }) {
     .slice(0, 80);
 }
 
+async function markSlotsPrinted(pool, { ids }) {
+  await ensureShowroomLocationsSchema(pool);
+  const cleanIds = Array.isArray(ids)
+    ? Array.from(new Set(ids.map((x) => parsePositiveInt(x)).filter(Boolean))).slice(0, 500)
+    : [];
+  if (cleanIds.length === 0) {
+    const err = new Error("لا توجد أصناف محددة للطباعة");
+    err.status = 400;
+    throw err;
+  }
+
+  const upd = await pool.query(
+    `
+    UPDATE showroom_product_locations
+    SET printed_count = COALESCE(printed_count, 0) + 1,
+        last_printed_at = NOW()
+    WHERE branch_id = 1 AND id = ANY($1::int[])
+    RETURNING id, printed_count, last_printed_at
+    `,
+    [cleanIds],
+  );
+
+  const totRes = await pool.query(
+    `
+    SELECT COUNT(*)::int AS total_slots,
+           COUNT(*) FILTER (WHERE COALESCE(printed_count, 0) > 0)::int AS printed_slots,
+           COALESCE(SUM(COALESCE(printed_count, 0)), 0)::int AS total_prints
+    FROM showroom_product_locations
+    WHERE branch_id = 1
+    `,
+  );
+
+  const t = totRes.rows[0] || {};
+  return {
+    updated: upd.rows.map((r) => ({
+      id: Number(r.id),
+      printed_count: Number(r.printed_count || 0),
+      last_printed_at: r.last_printed_at,
+    })),
+    printed_slots: Number(t.printed_slots || 0),
+    total_prints: Number(t.total_prints || 0),
+    total_slots: Number(t.total_slots || 0),
+  };
+}
+
+async function getInventoryAuditComparison(pool) {
+  await ensureShowroomLocationsSchema(pool);
+
+  const [slotsRes, unassignedRes] = await Promise.all([
+    pool.query(`
+      SELECT spl.id, spl.zone_code, spl.column_number, spl.slot_number,
+             spl.product_id, spl.pattern_label, spl.notes,
+             COALESCE(spl.counted_qty, 1)::int AS counted_qty,
+             COALESCE(spl.printed_count, 0)::int AS printed_count,
+             spl.last_printed_at,
+             z.label AS zone_label,
+             p.name AS product_name, p.manufacturer, p.barcode, p.retail_package, p.retail_price,
+             COALESCE((
+               SELECT SUM(s.quantity)
+               FROM stock s
+               WHERE s.product_id = spl.product_id AND s.warehouse_id = 1
+             ), 0)::numeric AS showroom_stock
+      FROM showroom_product_locations spl
+      LEFT JOIN showroom_location_zones z ON z.zone_code = spl.zone_code
+      JOIN products p ON p.id = spl.product_id
+      WHERE spl.branch_id = 1
+      ORDER BY spl.zone_code ASC, spl.column_number ASC, spl.slot_number ASC, spl.id ASC
+    `),
+    pool.query(`
+      SELECT p.id AS product_id, p.name AS product_name, p.manufacturer,
+             p.barcode, p.retail_package, p.retail_price,
+             SUM(s.quantity)::numeric AS showroom_stock
+      FROM stock s
+      JOIN products p ON p.id = s.product_id
+      WHERE s.warehouse_id = 1
+        AND NOT EXISTS (
+          SELECT 1 FROM showroom_product_locations spl
+          WHERE spl.branch_id = 1 AND spl.product_id = p.id
+        )
+      GROUP BY p.id, p.name, p.manufacturer, p.barcode, p.retail_package, p.retail_price
+      HAVING SUM(s.quantity) > 0
+      ORDER BY SUM(s.quantity) DESC, p.name ASC
+    `),
+  ]);
+
+  const byProductMap = new Map();
+  let totalPrintsCount = 0;
+  let printedSlotsCount = 0;
+
+  for (const row of slotsRes.rows) {
+    const pid = Number(row.product_id);
+    const zCode = normalizeZoneCode(row.zone_code);
+    const colNum = Number(row.column_number);
+    const slotNum = Number(row.slot_number);
+    const barcode = row.barcode ? String(row.barcode).trim() : null;
+    const patternLabel = row.pattern_label ? String(row.pattern_label).trim() : null;
+    const countedQty = Number(row.counted_qty ?? 1);
+    const printedCount = Number(row.printed_count ?? 0);
+
+    totalPrintsCount += printedCount;
+    if (printedCount > 0) printedSlotsCount += 1;
+
+    if (!byProductMap.has(pid)) {
+      byProductMap.set(pid, {
+        product_id: pid,
+        product_name: row.product_name || "",
+        manufacturer: row.manufacturer || null,
+        barcode,
+        retail_package: row.retail_package || null,
+        retail_price: row.retail_price != null ? Number(row.retail_price) : null,
+        system_stock: Number(row.showroom_stock || 0),
+        putaway_slots_count: 0,
+        putaway_qty: 0,
+        diff: 0,
+        status: "match",
+        zonesSet: new Set(),
+        printed_slots: 0,
+        total_prints: 0,
+        locations: [],
+      });
+    }
+
+    const entry = byProductMap.get(pid);
+    entry.putaway_slots_count += 1;
+    entry.putaway_qty += countedQty;
+    entry.zonesSet.add(zCode);
+    if (printedCount > 0) entry.printed_slots += 1;
+    entry.total_prints += printedCount;
+    entry.locations.push({
+      id: Number(row.id),
+      zone_code: zCode,
+      zone_label: row.zone_label || null,
+      column_number: colNum,
+      slot_number: slotNum,
+      column_code: formatColumnCode(zCode, colNum),
+      slot_code: formatSlotCode(zCode, colNum, slotNum),
+      full_code: formatFullCode(zCode, colNum, slotNum, barcode, pid, patternLabel),
+      pattern_label: patternLabel,
+      counted_qty: countedQty,
+      printed_count: printedCount,
+      last_printed_at: row.last_printed_at || null,
+      notes: row.notes || null,
+    });
+  }
+
+  let matchedCount = 0;
+  let shortageCount = 0;
+  let shortageUnits = 0;
+  let surplusCount = 0;
+  let surplusUnits = 0;
+  let totalPutawayQty = 0;
+  let totalSystemStockAssigned = 0;
+
+  const items = Array.from(byProductMap.values()).map((entry) => {
+    const diff = Number((entry.putaway_qty - entry.system_stock).toFixed(2));
+    const status = diff === 0 ? "match" : diff < 0 ? "shortage" : "surplus";
+    totalPutawayQty += entry.putaway_qty;
+    totalSystemStockAssigned += entry.system_stock;
+
+    if (status === "match") matchedCount += 1;
+    else if (status === "shortage") {
+      shortageCount += 1;
+      shortageUnits += Math.abs(diff);
+    } else {
+      surplusCount += 1;
+      surplusUnits += diff;
+    }
+
+    const zones = Array.from(entry.zonesSet).sort();
+    delete entry.zonesSet;
+    return {
+      ...entry,
+      diff,
+      status,
+      zones,
+    };
+  });
+
+  items.sort((a, b) => {
+    const aHasDiff = a.status !== "match" ? 0 : 1;
+    const bHasDiff = b.status !== "match" ? 0 : 1;
+    if (aHasDiff !== bHasDiff) return aHasDiff - bHasDiff;
+    const absDiffCmp = Math.abs(b.diff) - Math.abs(a.diff);
+    if (absDiffCmp !== 0) return absDiffCmp;
+    return String(a.product_name || "").localeCompare(String(b.product_name || ""), "ar");
+  });
+
+  let unassignedUnits = 0;
+  const unassignedItems = unassignedRes.rows.map((r) => {
+    const stock = Number(r.showroom_stock || 0);
+    unassignedUnits += stock;
+    return {
+      product_id: Number(r.product_id),
+      product_name: r.product_name || "",
+      manufacturer: r.manufacturer || null,
+      barcode: r.barcode ? String(r.barcode).trim() : null,
+      retail_package: r.retail_package || null,
+      retail_price: r.retail_price != null ? Number(r.retail_price) : null,
+      system_stock: stock,
+      putaway_slots_count: 0,
+      putaway_qty: 0,
+      diff: Number((-stock).toFixed(2)),
+      status: "unassigned",
+      zones: [],
+      printed_slots: 0,
+      total_prints: 0,
+      locations: [],
+    };
+  });
+
+  const totalSlots = slotsRes.rows.length;
+  return {
+    summary: {
+      assigned_products_count: items.length,
+      total_slots: totalSlots,
+      total_putaway_qty: Number(totalPutawayQty.toFixed(2)),
+      total_system_stock_assigned: Number(totalSystemStockAssigned.toFixed(2)),
+      matched_count: matchedCount,
+      shortage_count: shortageCount,
+      shortage_units: Number(shortageUnits.toFixed(2)),
+      surplus_count: surplusCount,
+      surplus_units: Number(surplusUnits.toFixed(2)),
+      unassigned_products_count: unassignedItems.length,
+      unassigned_units: Number(unassignedUnits.toFixed(2)),
+      printed_slots_count: printedSlotsCount,
+      unprinted_slots_count: Math.max(0, totalSlots - printedSlotsCount),
+      total_prints_count: totalPrintsCount,
+    },
+    items,
+    unassigned_items: unassignedItems,
+  };
+}
+
 module.exports = {
   ensureShowroomLocationsSchema,
   getZonesWithStats,
@@ -800,6 +1063,8 @@ module.exports = {
   moveLocationItem,
   reorderColumnItems,
   deleteLocationItem,
+  markSlotsPrinted,
+  getInventoryAuditComparison,
   getActiveLocationsMap,
   searchLocations,
 };
