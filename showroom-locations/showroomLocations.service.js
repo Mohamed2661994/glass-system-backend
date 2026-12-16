@@ -27,9 +27,11 @@ function formatSlotCode(zoneCode, columnNumber, slotNumber) {
   return `${formatColumnCode(zoneCode, columnNumber)}-${Number(slotNumber)}`;
 }
 
-function formatFullCode(zoneCode, columnNumber, slotNumber, barcode, productId) {
+function formatFullCode(zoneCode, columnNumber, slotNumber, barcode, productId, patternLabel) {
   const codeSuffix = String(barcode || "").trim() || String(productId);
-  return `${formatSlotCode(zoneCode, columnNumber, slotNumber)}-${codeSuffix}`;
+  const base = `${formatSlotCode(zoneCode, columnNumber, slotNumber)}-${codeSuffix}`;
+  const cleanPattern = String(patternLabel || "").trim();
+  return cleanPattern ? `${base} (${cleanPattern})` : base;
 }
 
 function formatLocationRow(row, otherLocations = []) {
@@ -38,6 +40,7 @@ function formatLocationRow(row, otherLocations = []) {
   const slotNumber = Number(row.slot_number);
   const productId = Number(row.product_id);
   const barcode = row.barcode ? String(row.barcode).trim() : null;
+  const patternLabel = row.pattern_label ? String(row.pattern_label).trim() : null;
 
   return {
     id: Number(row.id),
@@ -48,7 +51,8 @@ function formatLocationRow(row, otherLocations = []) {
     slot_number: slotNumber,
     column_code: formatColumnCode(zoneCode, columnNumber),
     slot_code: formatSlotCode(zoneCode, columnNumber, slotNumber),
-    full_code: formatFullCode(zoneCode, columnNumber, slotNumber, barcode, productId),
+    full_code: formatFullCode(zoneCode, columnNumber, slotNumber, barcode, productId, patternLabel),
+    pattern_label: patternLabel,
     product_id: productId,
     product_name: row.product_name || "",
     manufacturer: row.manufacturer || null,
@@ -86,6 +90,7 @@ async function ensureShowroomLocationsSchema(pool) {
         column_number INTEGER NOT NULL CHECK (column_number >= 1 AND column_number <= 99),
         slot_number INTEGER NOT NULL CHECK (slot_number >= 1),
         product_id INTEGER NOT NULL REFERENCES products(id) ON DELETE CASCADE,
+        pattern_label VARCHAR(80),
         notes TEXT,
         created_by INTEGER,
         created_by_name VARCHAR(120),
@@ -93,11 +98,22 @@ async function ensureShowroomLocationsSchema(pool) {
         updated_at TIMESTAMP DEFAULT NOW()
       );
 
+      ALTER TABLE showroom_product_locations
+        ADD COLUMN IF NOT EXISTS pattern_label VARCHAR(80);
+
       CREATE UNIQUE INDEX IF NOT EXISTS idx_showroom_loc_unique_slot
         ON showroom_product_locations (branch_id, zone_code, column_number, slot_number);
 
-      CREATE UNIQUE INDEX IF NOT EXISTS idx_showroom_loc_unique_col_prod
-        ON showroom_product_locations (branch_id, zone_code, column_number, product_id);
+      DROP INDEX IF EXISTS idx_showroom_loc_unique_col_prod;
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_showroom_loc_unique_col_prod_pattern
+        ON showroom_product_locations (
+          branch_id,
+          zone_code,
+          column_number,
+          product_id,
+          COALESCE(LOWER(TRIM(pattern_label)), '')
+        );
 
       CREATE INDEX IF NOT EXISTS idx_showroom_loc_product
         ON showroom_product_locations (product_id);
@@ -134,7 +150,7 @@ async function fetchOtherLocationsByProduct(client, productIds, excludeZone, exc
 
   const res = await client.query(
     `
-    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number,
+    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number, spl.pattern_label,
            z.label AS zone_label, p.barcode
     FROM showroom_product_locations spl
     LEFT JOIN showroom_location_zones z ON z.zone_code = spl.zone_code
@@ -151,6 +167,7 @@ async function fetchOtherLocationsByProduct(client, productIds, excludeZone, exc
   for (const r of res.rows) {
     const pid = Number(r.product_id);
     if (!map.has(pid)) map.set(pid, []);
+    const patternLabel = r.pattern_label ? String(r.pattern_label).trim() : null;
     map.get(pid).push({
       id: Number(r.id),
       zone_code: normalizeZoneCode(r.zone_code),
@@ -159,7 +176,8 @@ async function fetchOtherLocationsByProduct(client, productIds, excludeZone, exc
       slot_number: Number(r.slot_number),
       column_code: formatColumnCode(r.zone_code, r.column_number),
       slot_code: formatSlotCode(r.zone_code, r.column_number, r.slot_number),
-      full_code: formatFullCode(r.zone_code, r.column_number, r.slot_number, r.barcode, pid),
+      full_code: formatFullCode(r.zone_code, r.column_number, r.slot_number, r.barcode, pid, patternLabel),
+      pattern_label: patternLabel,
     });
   }
   return map;
@@ -356,12 +374,13 @@ async function getColumnItems(pool, { zone_code, column_number }) {
 
 async function assignProductToColumn(
   pool,
-  { zone_code, column_number, product_id, slot_number = null, notes = null, user = null },
+  { zone_code, column_number, product_id, slot_number = null, pattern_label = null, notes = null, user = null },
 ) {
   await ensureShowroomLocationsSchema(pool);
   const z = normalizeZoneCode(zone_code);
   const col = parsePositiveInt(column_number);
   const pid = parsePositiveInt(product_id);
+  const cleanPattern = typeof pattern_label === "string" ? pattern_label.trim().slice(0, 80) || null : null;
   if (!z || !col || col > 99 || !pid) {
     const err = new Error("بيانات المنطقة والعمود والصنف مطلوبة");
     err.status = 400;
@@ -393,10 +412,14 @@ async function assignProductToColumn(
     const existingInCol = await client.query(
       `
       SELECT id FROM showroom_product_locations
-      WHERE branch_id = 1 AND zone_code = $1 AND column_number = $2 AND product_id = $3
+      WHERE branch_id = 1
+        AND zone_code = $1
+        AND column_number = $2
+        AND product_id = $3
+        AND COALESCE(LOWER(TRIM(pattern_label)), '') = COALESCE(LOWER(TRIM($4)), '')
       FOR UPDATE
       `,
-      [z, col, pid],
+      [z, col, pid, cleanPattern || ""],
     );
 
     if (existingInCol.rows.length > 0) {
@@ -434,11 +457,11 @@ async function assignProductToColumn(
     const ins = await client.query(
       `
       INSERT INTO showroom_product_locations
-        (branch_id, zone_code, column_number, slot_number, product_id, notes, created_by, created_by_name)
-      VALUES (1, $1, $2, $3, $4, $5, $6, $7)
+        (branch_id, zone_code, column_number, slot_number, product_id, pattern_label, notes, created_by, created_by_name)
+      VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
       RETURNING id
       `,
-      [z, col, assignedSlot, pid, cleanNotes, user?.id || null, user?.username || null],
+      [z, col, assignedSlot, pid, cleanPattern, cleanNotes, user?.id || null, user?.username || null],
     );
 
     const item = await fetchEnrichedItemById(client, ins.rows[0].id);
@@ -454,6 +477,53 @@ async function assignProductToColumn(
     throw err;
   } finally {
     client.release();
+  }
+}
+
+async function updateLocationItem(pool, { id, pattern_label, notes }) {
+  await ensureShowroomLocationsSchema(pool);
+  const locId = parsePositiveInt(id);
+  if (!locId) {
+    const err = new Error("معرف السجل غير صالح");
+    err.status = 400;
+    throw err;
+  }
+
+  const sets = ["updated_at = NOW()"];
+  const params = [locId];
+
+  if (pattern_label !== undefined) {
+    const cleanPattern =
+      typeof pattern_label === "string"
+        ? pattern_label.trim().slice(0, 80) || null
+        : null;
+    params.push(cleanPattern);
+    sets.push(`pattern_label = $${params.length}`);
+  }
+  if (notes !== undefined) {
+    const cleanNotes = typeof notes === "string" ? notes.trim() || null : null;
+    params.push(cleanNotes);
+    sets.push(`notes = $${params.length}`);
+  }
+
+  try {
+    const upd = await pool.query(
+      `UPDATE showroom_product_locations SET ${sets.join(", ")} WHERE id = $1 AND branch_id = 1 RETURNING id`,
+      params,
+    );
+    if (!upd.rows.length) {
+      const err = new Error("السجل غير موجود");
+      err.status = 404;
+      throw err;
+    }
+    return fetchEnrichedItemById(pool, locId);
+  } catch (err) {
+    if (err?.code === "23505") {
+      const dupErr = new Error("هذا الصنف بنفس الرسمة/اللون مسكّن بالفعل في نفس العمود");
+      dupErr.status = 409;
+      throw dupErr;
+    }
+    throw err;
   }
 }
 
@@ -491,13 +561,17 @@ async function moveLocationItem(pool, { id, target_zone_code, target_column_numb
 
     const dupCheck = await client.query(
       `SELECT id FROM showroom_product_locations
-       WHERE branch_id = 1 AND zone_code = $1 AND column_number = $2 AND product_id = $3
+       WHERE branch_id = 1
+         AND zone_code = $1
+         AND column_number = $2
+         AND product_id = $3
+         AND COALESCE(LOWER(TRIM(pattern_label)), '') = COALESCE(LOWER(TRIM($4)), '')
        FOR UPDATE`,
-      [tz, tCol, cur.product_id],
+      [tz, tCol, cur.product_id, cur.pattern_label || ""],
     );
     if (dupCheck.rows.length > 0) {
       const err = new Error(
-        `هذا الصنف مسكّن بالفعل في ${formatColumnCode(tz, tCol)}`,
+        `هذا الصنف مسكّن بالفعل في ${formatColumnCode(tz, tCol)} بنفس التمييز`,
       );
       err.status = 409;
       throw err;
@@ -635,7 +709,7 @@ async function getActiveLocationsMap(pool) {
   await ensureShowroomLocationsSchema(pool);
 
   const res = await pool.query(`
-    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number, spl.notes,
+    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number, spl.pattern_label, spl.notes,
            z.label AS zone_label, p.barcode
     FROM showroom_product_locations spl
     LEFT JOIN showroom_location_zones z ON z.zone_code = spl.zone_code
@@ -648,6 +722,7 @@ async function getActiveLocationsMap(pool) {
   for (const r of res.rows) {
     const pid = Number(r.product_id);
     if (!byProduct[pid]) byProduct[pid] = [];
+    const patternLabel = r.pattern_label ? String(r.pattern_label).trim() : null;
     byProduct[pid].push({
       id: Number(r.id),
       zone_code: normalizeZoneCode(r.zone_code),
@@ -656,7 +731,8 @@ async function getActiveLocationsMap(pool) {
       slot_number: Number(r.slot_number),
       column_code: formatColumnCode(r.zone_code, r.column_number),
       slot_code: formatSlotCode(r.zone_code, r.column_number, r.slot_number),
-      full_code: formatFullCode(r.zone_code, r.column_number, r.slot_number, r.barcode, pid),
+      full_code: formatFullCode(r.zone_code, r.column_number, r.slot_number, r.barcode, pid, patternLabel),
+      pattern_label: patternLabel,
       notes: r.notes || null,
     });
   }
@@ -699,6 +775,7 @@ async function searchLocations(pool, { q }) {
         item.column_code,
         item.slot_code,
         item.full_code,
+        item.pattern_label,
         item.product_name,
         item.manufacturer,
         item.barcode,
@@ -719,6 +796,7 @@ module.exports = {
   upsertZone,
   getColumnItems,
   assignProductToColumn,
+  updateLocationItem,
   moveLocationItem,
   reorderColumnItems,
   deleteLocationItem,

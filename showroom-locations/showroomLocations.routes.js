@@ -87,6 +87,7 @@ function createShowroomLocationsRouter({ authMiddleware }) {
         column_number: req.body?.column_number,
         product_id: req.body?.product_id,
         slot_number: req.body?.slot_number || null,
+        pattern_label: req.body?.pattern_label || null,
         notes: req.body?.notes || null,
         user: req.user || null,
       });
@@ -136,6 +137,21 @@ function createShowroomLocationsRouter({ authMiddleware }) {
     } catch (err) {
       console.error("SHOWROOM LOCATIONS MOVE ERROR:", err);
       res.status(err.status || 500).json({ error: err.message || "فشل نقل الصنف" });
+    }
+  });
+
+  router.put("/:id", async (req, res) => {
+    try {
+      const item = await showroomLocationsService.updateLocationItem(pool, {
+        id: req.params.id,
+        pattern_label: req.body?.pattern_label,
+        notes: req.body?.notes,
+      });
+      emitLocationsUpdated(req, { action: "updated", id: Number(req.params.id) });
+      res.json({ ok: true, item });
+    } catch (err) {
+      console.error("SHOWROOM LOCATIONS UPDATE ERROR:", err);
+      res.status(err.status || 500).json({ error: err.message || "فشل تحديث تمييز الصنف" });
     }
   });
 
