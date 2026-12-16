@@ -1747,6 +1747,15 @@ stockReservationsService.ensureStockReservationsSchema(pool).catch((e) => {
   console.error("❌ stock_reservations schema init error:", e.message);
 });
 
+const showroomLocationsService = require("./showroom-locations/showroomLocations.service");
+const { createShowroomLocationsRouter } = require("./showroom-locations/showroomLocations.routes");
+const showroomLocationsRouter = createShowroomLocationsRouter({ authMiddleware });
+app.use("/api/showroom-locations", showroomLocationsRouter);
+app.use("/showroom-locations", showroomLocationsRouter);
+showroomLocationsService.ensureShowroomLocationsSchema(pool).catch((e) => {
+  console.error("❌ showroom_locations schema init error:", e.message);
+});
+
 if (process.env.GLASS_LOCAL_MIRROR === "1") {
   app.post("/__mirror/invalidate-cache", (_req, res) => {
     try {
