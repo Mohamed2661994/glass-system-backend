@@ -234,7 +234,9 @@ async function getZonesWithStats(pool) {
        ORDER BY sort_order ASC, zone_code ASC`,
     ),
     pool.query(
-      `SELECT zone_code, column_number, COUNT(*)::int AS cnt
+      `SELECT zone_code, column_number,
+              COUNT(*)::int AS cnt,
+              COALESCE(SUM(COALESCE(counted_qty, 1)), 0)::int AS qty_sum
        FROM showroom_product_locations
        WHERE branch_id = 1
        GROUP BY zone_code, column_number`,
@@ -253,23 +255,29 @@ async function getZonesWithStats(pool) {
   const byZone = new Map();
   for (const row of colCountsRes.rows) {
     const z = normalizeZoneCode(row.zone_code);
-    if (!byZone.has(z)) byZone.set(z, { total: 0, cols: {} });
+    if (!byZone.has(z)) byZone.set(z, { total: 0, totalQty: 0, cols: {}, colQtys: {} });
     const entry = byZone.get(z);
     const cnt = Number(row.cnt || 0);
-    entry.cols[Number(row.column_number)] = cnt;
+    const qtySum = Number(row.qty_sum || 0);
+    const colNum = Number(row.column_number);
+    entry.cols[colNum] = cnt;
+    entry.colQtys[colNum] = qtySum;
     entry.total += cnt;
+    entry.totalQty += qtySum;
   }
 
   const zones = zonesRes.rows.map((zRow) => {
     const zCode = normalizeZoneCode(zRow.zone_code);
-    const stats = byZone.get(zCode) || { total: 0, cols: {} };
+    const stats = byZone.get(zCode) || { total: 0, totalQty: 0, cols: {}, colQtys: {} };
     return {
       zone_code: zCode,
       label: zRow.label || null,
       columns_count: Number(zRow.columns_count || 10),
       sort_order: Number(zRow.sort_order || 0),
       total_items: stats.total,
+      total_qty: stats.totalQty,
       occupied_columns: stats.cols,
+      column_quantities: stats.colQtys,
       updated_at: zRow.updated_at,
     };
   });
