@@ -16985,6 +16985,8 @@ function parseDeviceDetails(ua) {
   };
 }
 
+const { notifyAuthEvent } = require("./utils/telegramAuthAlerts");
+
 app.post("/login", loginLimiter, async (req, res) => {
   try {
     const { username: rawUsername, password } = req.body;
@@ -17005,20 +17007,31 @@ app.post("/login", loginLimiter, async (req, res) => {
         : null) ||
       req.ip;
     const userAgent = req.headers["user-agent"] || "";
-    const deviceInfo = JSON.stringify(parseDeviceDetails(userAgent));
+    const deviceDetails = parseDeviceDetails(userAgent);
+    const deviceInfo = JSON.stringify(deviceDetails);
 
     const result = await pool.query(`SELECT * FROM users WHERE username = $1`, [
       username,
     ]);
 
     if (!result.rows.length) {
+      const cleanName = username.slice(0, 100);
       pool
         .query(
           `INSERT INTO user_activity (user_id, username, action, ip_address, user_agent, device_info)
            VALUES ($1, $2, 'failed_login', $3, $4, $5)`,
-          [0, username.slice(0, 100), clientIp, userAgent, deviceInfo],
+          [0, cleanName, clientIp, userAgent, deviceInfo],
         )
         .catch(() => {});
+
+      void notifyAuthEvent({
+        action: "failed_login",
+        username: cleanName,
+        userId: 0,
+        reason: "اسم مستخدم غير موجود",
+        ip: clientIp,
+        device: deviceDetails,
+      });
 
       return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
     }
@@ -17027,6 +17040,26 @@ app.post("/login", loginLimiter, async (req, res) => {
 
     // 🛡️ فحص الحسابات المعطلة إن وُجدت
     if (user.is_active === false) {
+      pool
+        .query(
+          `INSERT INTO user_activity (user_id, username, action, ip_address, user_agent, device_info)
+           VALUES ($1, $2, 'failed_login', $3, $4, $5)`,
+          [user.id, user.username, clientIp, userAgent, deviceInfo],
+        )
+        .catch(() => {});
+
+      void notifyAuthEvent({
+        action: "failed_login",
+        username: user.username,
+        userId: user.id,
+        fullName: user.full_name,
+        role: user.role,
+        branchId: user.branch_id,
+        reason: "حساب معطل",
+        ip: clientIp,
+        device: deviceDetails,
+      });
+
       return res.status(403).json({ error: "هذا الحساب معطل، يرجى مراجعة الإدارة" });
     }
 
@@ -17044,6 +17077,18 @@ app.post("/login", loginLimiter, async (req, res) => {
           [user.id, user.username, clientIp, userAgent, deviceInfo],
         )
         .catch(() => {});
+
+      void notifyAuthEvent({
+        action: "failed_login",
+        username: user.username,
+        userId: user.id,
+        fullName: user.full_name,
+        role,
+        branchId: user.branch_id,
+        reason: "كلمة مرور غير صحيحة",
+        ip: clientIp,
+        device: deviceDetails,
+      });
 
       return res.status(400).json({ error: "بيانات الدخول غير صحيحة" });
     }
@@ -17081,6 +17126,17 @@ app.post("/login", loginLimiter, async (req, res) => {
         [user.id, user.username, clientIp, userAgent, deviceInfo],
       )
       .catch((e) => console.error("LOG LOGIN ERR:", e.message));
+
+    void notifyAuthEvent({
+      action: "login",
+      username: user.username,
+      userId: user.id,
+      fullName: user.full_name,
+      role,
+      branchId: user.branch_id,
+      ip: clientIp,
+      device: deviceDetails,
+    });
   } catch (err) {
     console.error(err);
     res.status(500).json({ error: `Login error: ${err.message}` });
@@ -17138,7 +17194,8 @@ app.post("/logout", authMiddleware, async (req, res) => {
       (req.headers["x-forwarded-for"] ? String(req.headers["x-forwarded-for"]).split(",")[0].trim() : null) ||
       req.ip;
     const userAgent = req.headers["user-agent"] || "";
-    const deviceInfo = parseDeviceDetails(userAgent).formatted;
+    const deviceDetails = parseDeviceDetails(userAgent);
+    const deviceInfo = JSON.stringify(deviceDetails);
 
     await pool.query(
       `INSERT INTO user_activity (user_id, username, action, ip_address, user_agent, device_info)
@@ -17151,6 +17208,15 @@ app.post("/logout", authMiddleware, async (req, res) => {
         deviceInfo,
       ],
     );
+    void notifyAuthEvent({
+      action: "logout",
+      username: req.user.username,
+      userId: req.user.id,
+      role: req.user.role,
+      branchId: req.user.branch_id,
+      ip: clientIp,
+      device: deviceDetails,
+    });
     res.json({ success: true });
   } catch (err) {
     console.error("LOG LOGOUT ERR:", err);
@@ -17175,8 +17241,14 @@ app.get("/user-activity", authMiddleware, async (req, res) => {
       WHERE 1=1
     `;
 
-    if (action && action !== "all") {
-      params.push(action);
+    const normalizedAction =
+      action === "login_failed"
+        ? "failed_login"
+        : action === "login_success"
+          ? "login"
+          : action;
+    if (normalizedAction && normalizedAction !== "all") {
+      params.push(normalizedAction);
       query += ` AND action = $${params.length}`;
     }
 
