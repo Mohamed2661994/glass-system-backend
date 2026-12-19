@@ -6597,6 +6597,20 @@ app.post("/invoices/retail", async (req, res) => {
         });
     }
 
+    let showroomLocationDeductResult = {
+      affectedCount: 0,
+      deletedCount: 0,
+      decrementedCount: 0,
+      changes: [],
+    };
+    if (movement_type === "sale" && Array.isArray(items) && items.length > 0) {
+      showroomLocationDeductResult =
+        await showroomLocationsService.applyInvoiceLocationDeductions(client, {
+          items,
+          movementType: movement_type,
+        });
+    }
+
     // 🚀 Batch INSERT for stock_movements
     if (retailStockMovementsToInsert.length > 0) {
       const smValues = [];
@@ -6698,6 +6712,28 @@ app.post("/invoices/retail", async (req, res) => {
       }
     }
 
+    if (showroomLocationDeductResult.affectedCount > 0) {
+      const broadcast = req.app?.get("broadcastRealtime");
+      if (typeof broadcast === "function") {
+        broadcast("data:showroom-locations", {
+          action: "invoice_deducted",
+          invoice_id: invoiceId,
+          deleted_count: showroomLocationDeductResult.deletedCount,
+          decremented_count: showroomLocationDeductResult.decrementedCount,
+          ts: Date.now(),
+        });
+      }
+      const io = req.app?.get("io");
+      if (io) {
+        io.emit("showroom_locations_updated", {
+          action: "invoice_deducted",
+          invoice_id: invoiceId,
+          deleted_count: showroomLocationDeductResult.deletedCount,
+          decremented_count: showroomLocationDeductResult.decrementedCount,
+        });
+      }
+    }
+
     if (cashOutSync.action === "inserted") {
       const broadcast = req.app?.get("broadcastRealtime");
       if (typeof broadcast === "function") {
@@ -6771,6 +6807,7 @@ app.post("/invoices/retail", async (req, res) => {
       remaining_amount,
       journal_posted,
       cash_out_permission_number: cashOutSync.permissionNumber || null,
+      showroom_location_deductions: showroomLocationDeductResult,
     });
   } catch (err) {
     await client.query("ROLLBACK");

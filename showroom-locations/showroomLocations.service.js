@@ -747,7 +747,8 @@ async function getActiveLocationsMap(pool) {
   await ensureShowroomLocationsSchema(pool);
 
   const res = await pool.query(`
-    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number, spl.pattern_label, spl.notes,
+    SELECT spl.id, spl.product_id, spl.zone_code, spl.column_number, spl.slot_number,
+           spl.pattern_label, COALESCE(spl.counted_qty, 1)::int AS counted_qty, spl.notes,
            z.label AS zone_label, p.barcode
     FROM showroom_product_locations spl
     LEFT JOIN showroom_location_zones z ON z.zone_code = spl.zone_code
@@ -771,6 +772,7 @@ async function getActiveLocationsMap(pool) {
       slot_code: formatSlotCode(r.zone_code, r.column_number, r.slot_number),
       full_code: formatFullCode(r.zone_code, r.column_number, r.slot_number, r.barcode, pid, patternLabel),
       pattern_label: patternLabel,
+      counted_qty: Number(r.counted_qty ?? 1),
       notes: r.notes || null,
     });
   }
@@ -1061,6 +1063,82 @@ async function getInventoryAuditComparison(pool) {
   };
 }
 
+async function applyInvoiceLocationDeductions(client, { items = [], movementType = "sale" }) {
+  const result = {
+    affectedCount: 0,
+    deletedCount: 0,
+    decrementedCount: 0,
+    changes: [],
+  };
+  if (movementType !== "sale" || !Array.isArray(items) || items.length === 0) {
+    return result;
+  }
+
+  const byLocationId = new Map();
+  for (const it of items) {
+    if (!it || it.is_return) continue;
+    const locId = parsePositiveInt(it.showroom_location_id);
+    const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
+    if (!locId || qty <= 0) continue;
+    byLocationId.set(locId, (byLocationId.get(locId) || 0) + qty);
+  }
+
+  if (byLocationId.size === 0) return result;
+
+  for (const [locId, deductQty] of byLocationId.entries()) {
+    const rowRes = await client.query(
+      `SELECT id, zone_code, column_number, slot_number, product_id, pattern_label,
+              COALESCE(counted_qty, 1)::int AS counted_qty
+       FROM showroom_product_locations
+       WHERE id = $1 AND branch_id = 1
+       FOR UPDATE`,
+      [locId],
+    );
+    if (!rowRes.rows.length) continue;
+
+    const row = rowRes.rows[0];
+    const currentQty = Number(row.counted_qty ?? 1);
+    const remaining = currentQty - deductQty;
+    const slotCode = formatSlotCode(row.zone_code, row.column_number, row.slot_number);
+
+    if (remaining <= 0) {
+      await client.query(
+        `DELETE FROM showroom_product_locations WHERE id = $1 AND branch_id = 1`,
+        [locId],
+      );
+      result.affectedCount += 1;
+      result.deletedCount += 1;
+      result.changes.push({
+        id: locId,
+        slot_code: slotCode,
+        pattern_label: row.pattern_label || null,
+        action: "deleted",
+        deducted: deductQty,
+        remaining: 0,
+      });
+    } else {
+      await client.query(
+        `UPDATE showroom_product_locations
+         SET counted_qty = $1, updated_at = NOW()
+         WHERE id = $2 AND branch_id = 1`,
+        [remaining, locId],
+      );
+      result.affectedCount += 1;
+      result.decrementedCount += 1;
+      result.changes.push({
+        id: locId,
+        slot_code: slotCode,
+        pattern_label: row.pattern_label || null,
+        action: "decremented",
+        deducted: deductQty,
+        remaining,
+      });
+    }
+  }
+
+  return result;
+}
+
 module.exports = {
   ensureShowroomLocationsSchema,
   getZonesWithStats,
@@ -1073,6 +1151,7 @@ module.exports = {
   deleteLocationItem,
   markSlotsPrinted,
   getInventoryAuditComparison,
+  applyInvoiceLocationDeductions,
   getActiveLocationsMap,
   searchLocations,
 };
