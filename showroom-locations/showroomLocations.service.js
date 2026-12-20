@@ -132,6 +132,18 @@ async function ensureShowroomLocationsSchema(pool) {
 
       CREATE INDEX IF NOT EXISTS idx_showroom_loc_zone_col
         ON showroom_product_locations (zone_code, column_number);
+
+      ALTER TABLE invoice_items
+        ADD COLUMN IF NOT EXISTS showroom_location_id INTEGER;
+
+      ALTER TABLE invoice_items
+        ADD COLUMN IF NOT EXISTS showroom_slot_code VARCHAR(32);
+
+      ALTER TABLE invoice_items
+        ADD COLUMN IF NOT EXISTS showroom_pattern_label VARCHAR(80);
+
+      ALTER TABLE invoice_items
+        ADD COLUMN IF NOT EXISTS showroom_deducted_qty INTEGER NOT NULL DEFAULT 0;
     `);
 
     for (let i = 0; i < DEFAULT_ZONES.length; i++) {
@@ -1069,6 +1081,7 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
     deletedCount: 0,
     decrementedCount: 0,
     changes: [],
+    snapshotsByLocationId: {},
   };
   if (movementType !== "sale" || !Array.isArray(items) || items.length === 0) {
     return result;
@@ -1076,7 +1089,7 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
 
   const byLocationId = new Map();
   for (const it of items) {
-    if (!it || it.is_return) continue;
+    if (!it || it.is_return || it.itemIsReturn) continue;
     const locId = parsePositiveInt(it.showroom_location_id);
     const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
     if (!locId || qty <= 0) continue;
@@ -1084,6 +1097,8 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
   }
 
   if (byLocationId.size === 0) return result;
+
+  const metaByLoc = new Map();
 
   for (const [locId, deductQty] of byLocationId.entries()) {
     const rowRes = await client.query(
@@ -1097,9 +1112,23 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
     if (!rowRes.rows.length) continue;
 
     const row = rowRes.rows[0];
-    const currentQty = Number(row.counted_qty ?? 1);
+    const currentQty = Math.max(0, Number(row.counted_qty ?? 1));
+    const actualDeducted = Math.min(currentQty, deductQty);
     const remaining = currentQty - deductQty;
     const slotCode = formatSlotCode(row.zone_code, row.column_number, row.slot_number);
+    const patternLabel = row.pattern_label ? String(row.pattern_label).trim() : null;
+
+    metaByLoc.set(locId, {
+      slot_code: slotCode,
+      pattern_label: patternLabel,
+      remaining_deducted: actualDeducted,
+    });
+    result.snapshotsByLocationId[locId] = {
+      showroom_location_id: locId,
+      showroom_slot_code: slotCode,
+      showroom_pattern_label: patternLabel,
+      showroom_deducted_qty: actualDeducted,
+    };
 
     if (remaining <= 0) {
       await client.query(
@@ -1111,9 +1140,9 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
       result.changes.push({
         id: locId,
         slot_code: slotCode,
-        pattern_label: row.pattern_label || null,
+        pattern_label: patternLabel,
         action: "deleted",
-        deducted: deductQty,
+        deducted: actualDeducted,
         remaining: 0,
       });
     } else {
@@ -1128,12 +1157,314 @@ async function applyInvoiceLocationDeductions(client, { items = [], movementType
       result.changes.push({
         id: locId,
         slot_code: slotCode,
-        pattern_label: row.pattern_label || null,
+        pattern_label: patternLabel,
         action: "decremented",
-        deducted: deductQty,
+        deducted: actualDeducted,
         remaining,
       });
     }
+  }
+
+  // Enrich items in-place so insertInvoiceItemsBatch saves permanent snapshot
+  for (const it of items) {
+    if (!it || it.is_return || it.itemIsReturn) {
+      it.showroom_location_id = null;
+      it.showroom_slot_code = null;
+      it.showroom_pattern_label = null;
+      it.showroom_deducted_qty = 0;
+      continue;
+    }
+    const locId = parsePositiveInt(it.showroom_location_id);
+    const meta = locId ? metaByLoc.get(locId) : null;
+    if (!meta) {
+      it.showroom_location_id = null;
+      it.showroom_slot_code = null;
+      it.showroom_pattern_label = null;
+      it.showroom_deducted_qty = 0;
+      continue;
+    }
+    const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
+    const take = Math.min(meta.remaining_deducted, qty);
+    meta.remaining_deducted -= take;
+    it.showroom_location_id = locId;
+    it.showroom_slot_code = meta.slot_code;
+    it.showroom_pattern_label = meta.pattern_label;
+    it.showroom_deducted_qty = take;
+  }
+
+  return result;
+}
+
+/**
+ * Reconciles showroom location deductions safely when editing a retail sale invoice.
+ * - Compares old persisted showroom_deducted_qty per showroom_location_id against incoming desired qty.
+ * - Unchanged slot + qty -> zero DB writes, snapshot preserved verbatim.
+ * - Increased qty -> deducts only the positive delta from the slot (decrements or deletes if <= 0).
+ * - Decreased qty / removed item / swapped slot -> restores qty back to slot if slot still exists;
+ *   if slot was previously deleted (counted_qty hit 0), skips re-insert to avoid slot collisions
+ *   and reports it cleanly in `unrestoredLocations`.
+ * - Enriches `newItems` in-place so `insertInvoiceItemsBatch` persists accurate snapshots.
+ */
+async function reconcileInvoiceLocationAdjustments(
+  client,
+  { oldItems = [], newItems = [], movementType = "sale" },
+) {
+  const result = {
+    affectedCount: 0,
+    deletedCount: 0,
+    decrementedCount: 0,
+    restoredCount: 0,
+    unrestoredLocations: [],
+    changes: [],
+  };
+
+  if (movementType !== "sale") {
+    for (const it of newItems) {
+      it.showroom_location_id = null;
+      it.showroom_slot_code = null;
+      it.showroom_pattern_label = null;
+      it.showroom_deducted_qty = 0;
+    }
+    return result;
+  }
+
+  const oldByLoc = new Map();
+  for (const old of oldItems) {
+    if (!old || old.is_return) continue;
+    const locId = parsePositiveInt(old.showroom_location_id);
+    if (!locId) continue;
+    const prev = oldByLoc.get(locId) || {
+      deductedQty: 0,
+      slot_code: null,
+      pattern_label: null,
+    };
+    prev.deductedQty += Math.max(0, Math.round(Number(old.showroom_deducted_qty) || 0));
+    if (!prev.slot_code && old.showroom_slot_code) {
+      prev.slot_code = String(old.showroom_slot_code).trim();
+    }
+    if (!prev.pattern_label && old.showroom_pattern_label) {
+      prev.pattern_label = String(old.showroom_pattern_label).trim();
+    }
+    oldByLoc.set(locId, prev);
+  }
+
+  const newByLoc = new Map();
+  for (const it of newItems) {
+    if (!it || it.is_return || it.itemIsReturn) continue;
+    const locId = parsePositiveInt(it.showroom_location_id);
+    const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
+    if (!locId || qty <= 0) continue;
+    const prev = newByLoc.get(locId) || {
+      wantedQty: 0,
+      slot_code: null,
+      pattern_label: null,
+    };
+    prev.wantedQty += qty;
+    if (!prev.slot_code && it.showroom_slot_code) {
+      prev.slot_code = String(it.showroom_slot_code).trim();
+    }
+    if (!prev.pattern_label && it.showroom_pattern_label) {
+      prev.pattern_label = String(it.showroom_pattern_label).trim();
+    }
+    newByLoc.set(locId, prev);
+  }
+
+  const allLocIds = new Set([...oldByLoc.keys(), ...newByLoc.keys()]);
+  const finalMetaByLoc = new Map();
+
+  for (const locId of allLocIds) {
+    const oldInfo = oldByLoc.get(locId) || {
+      deductedQty: 0,
+      slot_code: null,
+      pattern_label: null,
+    };
+    const newInfo = newByLoc.get(locId) || {
+      wantedQty: 0,
+      slot_code: null,
+      pattern_label: null,
+    };
+
+    const prevDeducted = oldInfo.deductedQty;
+    const wanted = newInfo.wantedQty;
+    const delta = wanted - prevDeducted;
+
+    // Preserve snapshot even if slot was deleted
+    let slotCode = oldInfo.slot_code || newInfo.slot_code || null;
+    let patternLabel = oldInfo.pattern_label || newInfo.pattern_label || null;
+    let finalDeducted = prevDeducted;
+
+    if (delta === 0) {
+      // Unchanged: zero DB writes needed!
+      if (wanted > 0 && !slotCode) {
+        const lookupRes = await client.query(
+          `SELECT zone_code, column_number, slot_number, pattern_label
+           FROM showroom_product_locations
+           WHERE id = $1 AND branch_id = 1`,
+          [locId],
+        );
+        if (lookupRes.rows.length) {
+          const r = lookupRes.rows[0];
+          slotCode = formatSlotCode(r.zone_code, r.column_number, r.slot_number);
+          patternLabel = r.pattern_label ? String(r.pattern_label).trim() : null;
+        }
+      }
+      if (wanted > 0 && (slotCode || prevDeducted > 0)) {
+        finalMetaByLoc.set(locId, {
+          slot_code: slotCode,
+          pattern_label: patternLabel,
+          remaining_deducted: finalDeducted,
+        });
+      }
+      continue;
+    }
+
+    const rowRes = await client.query(
+      `SELECT id, zone_code, column_number, slot_number, product_id, pattern_label,
+              COALESCE(counted_qty, 1)::int AS counted_qty
+       FROM showroom_product_locations
+       WHERE id = $1 AND branch_id = 1
+       FOR UPDATE`,
+      [locId],
+    );
+
+    if (delta > 0) {
+      if (!rowRes.rows.length) {
+        // Slot no longer exists (e.g., depleted previously)
+        if (wanted > 0 && (oldInfo.slot_code || prevDeducted > 0)) {
+          finalMetaByLoc.set(locId, {
+            slot_code: slotCode,
+            pattern_label: patternLabel,
+            remaining_deducted: finalDeducted,
+          });
+        }
+        continue;
+      }
+
+      const row = rowRes.rows[0];
+      slotCode = formatSlotCode(row.zone_code, row.column_number, row.slot_number);
+      patternLabel = row.pattern_label ? String(row.pattern_label).trim() : null;
+      const currentQty = Math.max(0, Number(row.counted_qty ?? 1));
+      const actualExtraDeducted = Math.min(currentQty, delta);
+      const remaining = currentQty - delta;
+      finalDeducted = prevDeducted + actualExtraDeducted;
+
+      if (remaining <= 0) {
+        await client.query(
+          `DELETE FROM showroom_product_locations WHERE id = $1 AND branch_id = 1`,
+          [locId],
+        );
+        result.affectedCount += 1;
+        result.deletedCount += 1;
+        result.changes.push({
+          id: locId,
+          slot_code: slotCode,
+          pattern_label: patternLabel,
+          action: "deleted",
+          deducted: actualExtraDeducted,
+          remaining: 0,
+        });
+      } else {
+        await client.query(
+          `UPDATE showroom_product_locations
+           SET counted_qty = $1, updated_at = NOW()
+           WHERE id = $2 AND branch_id = 1`,
+          [remaining, locId],
+        );
+        result.affectedCount += 1;
+        result.decrementedCount += 1;
+        result.changes.push({
+          id: locId,
+          slot_code: slotCode,
+          pattern_label: patternLabel,
+          action: "decremented",
+          deducted: actualExtraDeducted,
+          remaining,
+        });
+      }
+
+      finalMetaByLoc.set(locId, {
+        slot_code: slotCode,
+        pattern_label: patternLabel,
+        remaining_deducted: finalDeducted,
+      });
+    } else {
+      // delta < 0 -> restore Math.abs(delta) back to slot
+      const restoreQty = Math.abs(delta);
+      if (!rowRes.rows.length) {
+        // Slot was deleted earlier; do not blindly re-insert (slot number may be reused)
+        result.unrestoredLocations.push({
+          id: locId,
+          slot_code: slotCode,
+          pattern_label: patternLabel,
+          qty: restoreQty,
+        });
+        if (wanted > 0 && (slotCode || prevDeducted > 0)) {
+          finalMetaByLoc.set(locId, {
+            slot_code: slotCode,
+            pattern_label: patternLabel,
+            remaining_deducted: Math.min(prevDeducted, wanted),
+          });
+        }
+        continue;
+      }
+
+      const row = rowRes.rows[0];
+      slotCode = formatSlotCode(row.zone_code, row.column_number, row.slot_number);
+      patternLabel = row.pattern_label ? String(row.pattern_label).trim() : null;
+      const newCountedQty = Math.max(0, Number(row.counted_qty ?? 0)) + restoreQty;
+      await client.query(
+        `UPDATE showroom_product_locations
+         SET counted_qty = $1, updated_at = NOW()
+         WHERE id = $2 AND branch_id = 1`,
+        [newCountedQty, locId],
+      );
+      result.affectedCount += 1;
+      result.restoredCount += 1;
+      result.changes.push({
+        id: locId,
+        slot_code: slotCode,
+        pattern_label: patternLabel,
+        action: "restored",
+        restored: restoreQty,
+        remaining: newCountedQty,
+      });
+
+      finalDeducted = Math.max(0, prevDeducted - restoreQty);
+      if (wanted > 0) {
+        finalMetaByLoc.set(locId, {
+          slot_code: slotCode,
+          pattern_label: patternLabel,
+          remaining_deducted: finalDeducted,
+        });
+      }
+    }
+  }
+
+  // Enrich newItems in-place for batch insert
+  for (const it of newItems) {
+    if (!it || it.is_return || it.itemIsReturn) {
+      it.showroom_location_id = null;
+      it.showroom_slot_code = null;
+      it.showroom_pattern_label = null;
+      it.showroom_deducted_qty = 0;
+      continue;
+    }
+    const locId = parsePositiveInt(it.showroom_location_id);
+    const meta = locId ? finalMetaByLoc.get(locId) : null;
+    if (!meta) {
+      it.showroom_location_id = null;
+      it.showroom_slot_code = null;
+      it.showroom_pattern_label = null;
+      it.showroom_deducted_qty = 0;
+      continue;
+    }
+    const qty = Math.max(0, Math.round(Number(it.quantity) || 0));
+    const take = Math.min(meta.remaining_deducted, qty);
+    meta.remaining_deducted -= take;
+    it.showroom_location_id = locId;
+    it.showroom_slot_code = meta.slot_code;
+    it.showroom_pattern_label = meta.pattern_label;
+    it.showroom_deducted_qty = take;
   }
 
   return result;
@@ -1152,6 +1483,7 @@ module.exports = {
   markSlotsPrinted,
   getInventoryAuditComparison,
   applyInvoiceLocationDeductions,
+  reconcileInvoiceLocationAdjustments,
   getActiveLocationsMap,
   searchLocations,
 };

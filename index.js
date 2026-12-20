@@ -3314,7 +3314,7 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
 
   for (const item of normalizedItems) {
     itemValues.push(
-      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
+      `($${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++},$${paramIdx++})`,
     );
     itemParams.push(
       invoiceId,
@@ -3334,12 +3334,16 @@ async function insertInvoiceItemsBatch(client, invoiceId, normalizedItems) {
       Number(item.clearance_commission || 0),
       Boolean(item.clearance_no_return),
       item.notes || null,
+      item.showroom_location_id ? Number(item.showroom_location_id) : null,
+      item.showroom_slot_code || null,
+      item.showroom_pattern_label || null,
+      Number(item.showroom_deducted_qty || 0),
     );
   }
 
   await client.query(
     `INSERT INTO invoice_items
-      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return, notes)
+      (invoice_id, product_id, product_name, package, price, quantity, discount, total, variant_id, is_return, cost_price, is_clearance, clearance_offer_id, clearance_original_price, clearance_commission, clearance_no_return, notes, showroom_location_id, showroom_slot_code, showroom_pattern_label, showroom_deducted_qty)
      VALUES ${itemValues.join(",")}`,
     itemParams,
   );
@@ -3430,6 +3434,7 @@ function buildInvoiceItemStructureSnapshot(item) {
     discount: Number(item?.discount || 0),
     is_return: Boolean(item?.itemIsReturn ?? item?.is_return),
     notes: String(item?.notes || "").trim(),
+    showroom_location_id: Number(item?.showroom_location_id || 0),
   };
 }
 
@@ -3451,7 +3456,8 @@ function compareInvoiceItemStructure(a, b) {
     a.quantity - b.quantity ||
     a.discount - b.discount ||
     Number(a.is_return) - Number(b.is_return) ||
-    a.notes.localeCompare(b.notes)
+    a.notes.localeCompare(b.notes) ||
+    a.showroom_location_id - b.showroom_location_id
   );
 }
 
@@ -3479,7 +3485,8 @@ async function invoiceItemsHaveStructuralChanges(
       quantity,
       discount,
       is_return,
-      COALESCE(notes, '') AS notes
+      COALESCE(notes, '') AS notes,
+      COALESCE(showroom_location_id, 0) AS showroom_location_id
     FROM invoice_items
     WHERE invoice_id = $1
     `,
@@ -3510,7 +3517,8 @@ async function invoiceItemsHaveStructuralChanges(
       currentItem.quantity !== incomingItem.quantity ||
       currentItem.discount !== incomingItem.discount ||
       currentItem.is_return !== incomingItem.is_return ||
-      currentItem.notes !== incomingItem.notes
+      currentItem.notes !== incomingItem.notes ||
+      currentItem.showroom_location_id !== incomingItem.showroom_location_id
     ) {
       return true;
     }
@@ -6518,6 +6526,21 @@ app.post("/invoices/retail", async (req, res) => {
     const invoiceId = invoiceRes.rows[0].id;
 
     /* ================== الأصناف + الإضافات + المخزن ================== */
+    // Deduct showroom putaway slots first inside the same transaction so snapshots are saved on invoice_items
+    let showroomLocationDeductResult = {
+      affectedCount: 0,
+      deletedCount: 0,
+      decrementedCount: 0,
+      changes: [],
+    };
+    if (movement_type === "sale" && normalizedItems.length > 0) {
+      showroomLocationDeductResult =
+        await showroomLocationsService.applyInvoiceLocationDeductions(client, {
+          items: normalizedItems,
+          movementType: movement_type,
+        });
+    }
+
     // 🚀 Batch INSERT for invoice_items & invoice_extras
     await insertInvoiceItemsBatch(client, invoiceId, normalizedItems);
     if (normalizedExtras.length > 0) {
@@ -6594,20 +6617,6 @@ app.post("/invoices/retail", async (req, res) => {
           items: normalizedItems,
           reservationActions: req.body.reservation_actions,
           user: req.user,
-        });
-    }
-
-    let showroomLocationDeductResult = {
-      affectedCount: 0,
-      deletedCount: 0,
-      decrementedCount: 0,
-      changes: [],
-    };
-    if (movement_type === "sale" && Array.isArray(items) && items.length > 0) {
-      showroomLocationDeductResult =
-        await showroomLocationsService.applyInvoiceLocationDeductions(client, {
-          items,
-          movementType: movement_type,
         });
     }
 
@@ -6939,7 +6948,30 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
         ? Number(bodyPrevBalance)
         : Number(previous_balance || 0);
 
+    let showroomLocationAdjustResult = {
+      affectedCount: 0,
+      deletedCount: 0,
+      decrementedCount: 0,
+      restoredCount: 0,
+      unrestoredLocations: [],
+      changes: [],
+    };
+
     if (itemsChanged) {
+      // Load previous showroom location snapshots BEFORE deleting old invoice_items
+      const oldLocationItemsRes =
+        movement_type === "sale"
+          ? await client.query(
+              `SELECT product_id, COALESCE(variant_id, 0) AS variant_id, quantity,
+                      COALESCE(is_return, false) AS is_return,
+                      showroom_location_id, showroom_slot_code, showroom_pattern_label,
+                      COALESCE(showroom_deducted_qty, 0)::int AS showroom_deducted_qty
+               FROM invoice_items
+               WHERE invoice_id = $1`,
+              [invoiceId],
+            )
+          : { rows: [] };
+
       let retailEditClearanceCheck = null;
       if (movement_type === "sale" && normalizedItems.length > 0) {
         const existingLinesRes = await client.query(
@@ -7002,6 +7034,18 @@ app.put("/invoices/retail/:id", authMiddleware, async (req, res) => {
           retailEditClearanceCheck.matchedOfferProductIds,
           req.app.get("io"),
         );
+      }
+
+      if (movement_type === "sale") {
+        showroomLocationAdjustResult =
+          await showroomLocationsService.reconcileInvoiceLocationAdjustments(
+            client,
+            {
+              oldItems: oldLocationItemsRes.rows,
+              newItems: normalizedItems,
+              movementType: movement_type,
+            },
+          );
       }
 
       /* ================================
@@ -7214,6 +7258,7 @@ RETURNING invoice_revision
       invoice_revision: currentRevision + 1,
       cash_out_action: cashOutSync.action,
       cash_out_permission_number: cashOutSync.permissionNumber || null,
+      showroom_location_adjustments: showroomLocationAdjustResult,
     });
   } catch (err) {
     await client.query("ROLLBACK");
@@ -7809,6 +7854,10 @@ app.get("/invoices/:id/edit", async (req, res) => {
           co.offer_type AS clearance_offer_type,
           NULLIF((co.bundle_config->>'trigger_product_id'), '')::int AS clearance_trigger_product_id,
           ii.notes,
+          ii.showroom_location_id,
+          ii.showroom_slot_code,
+          ii.showroom_pattern_label,
+          COALESCE(ii.showroom_deducted_qty, 0)::int AS showroom_deducted_qty,
           p.manufacturer,
           CASE WHEN (SELECT is_admin FROM viewer) THEN ii.cost_price ELSE NULL END AS cost_price
         FROM invoice_items ii
@@ -7840,6 +7889,10 @@ app.get("/invoices/:id/edit", async (req, res) => {
               'clearance_offer_type', il.clearance_offer_type,
               'clearance_trigger_product_id', il.clearance_trigger_product_id,
               'notes', il.notes,
+              'showroom_location_id', il.showroom_location_id,
+              'showroom_slot_code', il.showroom_slot_code,
+              'showroom_pattern_label', il.showroom_pattern_label,
+              'showroom_deducted_qty', il.showroom_deducted_qty,
               'manufacturer', il.manufacturer,
               'cost_price', il.cost_price
             )
