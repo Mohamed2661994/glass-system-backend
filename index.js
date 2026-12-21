@@ -18418,66 +18418,180 @@ app.get("/chat/users", authMiddleware, async (req, res) => {
 });
 
 /* ===============================
-   🖨️ LOCAL PRINT SERVICE
+   🖨️ LOCAL PRINT SERVICE (Embedded Glass Offline Mirror Print Queue)
 ================================ */
+const pendingPrintAcks = new Map();
+
+function mintShortLivedPrintToken(user) {
+  return jwt_auth.sign(
+    {
+      id: user.id,
+      username: user.username,
+      role: user.role,
+      branch_id: user.branch_id || 1,
+      printJob: true,
+    },
+    JWT_SECRET,
+    { expiresIn: "120s" },
+  );
+}
+
+async function getConnectedPrinterCount(io, branchId) {
+  if (!io) return { branchCount: 0, globalCount: 0, targetRoom: null };
+  const branchRoom = `branch_${branchId}_printers`;
+  try {
+    const branchSockets = await io.in(branchRoom).fetchSockets();
+    if (branchSockets.length > 0) {
+      return {
+        branchCount: branchSockets.length,
+        globalCount: branchSockets.length,
+        targetRoom: branchRoom,
+      };
+    }
+    const allSockets = await io.in("printers").fetchSockets();
+    return {
+      branchCount: 0,
+      globalCount: allSockets.length,
+      targetRoom: allSockets.length > 0 ? "printers" : null,
+    };
+  } catch {
+    const bSize = io.sockets?.adapter?.rooms?.get(branchRoom)?.size || 0;
+    const gSize = io.sockets?.adapter?.rooms?.get("printers")?.size || 0;
+    return {
+      branchCount: bSize,
+      globalCount: gSize,
+      targetRoom: bSize > 0 ? branchRoom : gSize > 0 ? "printers" : null,
+    };
+  }
+}
+
+async function dispatchPrintJobAndWait(req, { type, id, printPath, branchId, timeoutMs = 18000 }) {
+  const io = req.app.get("io");
+  const { targetRoom } = await getConnectedPrinterCount(io, branchId);
+
+  if (!targetRoom || !io) {
+    return {
+      status: 503,
+      body: {
+        success: false,
+        error: "جهاز الطباعة بالمحل (Glass Offline Mirror) غير متصل حالياً بالإنترنت",
+      },
+    };
+  }
+
+  const jobId = `pj_${type}_${id}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const printToken = mintShortLivedPrintToken(req.user);
+
+  const payload = {
+    jobId,
+    type,
+    id: String(id),
+    path: printPath,
+    branch_id: branchId,
+    token: printToken,
+    timestamp: Date.now(),
+  };
+
+  const ackPromise = new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pendingPrintAcks.delete(jobId);
+      resolve({ timeout: true });
+    }, timeoutMs);
+    pendingPrintAcks.set(jobId, { resolve, timer });
+  });
+
+  // Emit strictly to the resolved single room to avoid duplicate prints
+  io.to(targetRoom).emit("print-job", payload);
+
+  const ack = await ackPromise;
+  if (ack?.timeout) {
+    return {
+      status: 202,
+      body: {
+        success: true,
+        queued: true,
+        jobId,
+        message: "تم إرسال أمر الطباعة لطابور المحل وجاري التنفيذ",
+      },
+    };
+  }
+  if (ack?.ok) {
+    return {
+      status: 200,
+      body: {
+        success: true,
+        jobId,
+        mode: ack.mode || "direct-thermal",
+        printer: ack.printer || null,
+        message: type === "barcode" ? "تمت طباعة الباركود بالمحل بنجاح" : "تمت طباعة الفاتورة بالمحل بنجاح",
+      },
+    };
+  }
+  return {
+    status: 502,
+    body: {
+      success: false,
+      jobId,
+      error: ack?.error || "فشلت الطباعة على جهاز المحل",
+    },
+  };
+}
+
+app.get("/print/status", authMiddleware, async (req, res) => {
+  try {
+    const branchId = Number(req.user?.branch_id || 1);
+    const io = req.app.get("io");
+    const info = await getConnectedPrinterCount(io, branchId);
+    res.json({
+      connected: Boolean(info.targetRoom),
+      branch_id: branchId,
+      branch_printers_count: info.branchCount,
+      total_printers_count: info.globalCount,
+    });
+  } catch (err) {
+    console.error("PRINT STATUS ERROR:", err);
+    res.status(500).json({ error: "فشل فحص حالة الطابعة" });
+  }
+});
+
 app.post("/print/invoice/:id", authMiddleware, async (req, res) => {
   try {
-    const { id } = req.params;
-    const branchId = req.user?.branch_id || 1;
-    const broadcast = req.app.get("broadcastRealtime");
-    const io = req.app.get("io");
-
-    const payload = {
-      type: "invoice",
-      id: id,
-      path: `/invoices/${id}/print-thermal`,
-      branch_id: branchId,
-      timestamp: Date.now()
-    };
-
-    if (typeof broadcast === "function") {
-      broadcast("print-job", payload, `branch_${branchId}_printers`);
-      broadcast("print-job", payload, "printers");
-    } else if (io) {
-      io.to(`branch_${branchId}_printers`).emit("print-job", payload);
-      io.to("printers").emit("print-job", payload);
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: "رقم الفاتورة غير صحيح" });
     }
-
-    res.json({ success: true, message: "Print job sent successfully" });
+    const branchId = Number(req.user?.branch_id || 1);
+    const result = await dispatchPrintJobAndWait(req, {
+      type: "invoice",
+      id,
+      printPath: `/invoices/${id}/print-thermal`,
+      branchId,
+    });
+    res.status(result.status).json(result.body);
   } catch (err) {
     console.error("PRINT INVOICE ERROR:", err);
-    res.status(500).json({ error: "فشل إرسال أمر الطباعة" });
+    res.status(500).json({ success: false, error: "فشل إرسال أمر الطباعة" });
   }
 });
 
 app.post("/print/barcode/:id", authMiddleware, async (req, res) => {
   try {
-    const { id } = req.params;
-    const { count = 1 } = req.body;
-    const branchId = req.user?.branch_id || 1;
-    const broadcast = req.app.get("broadcastRealtime");
-    const io = req.app.get("io");
-
-    const payload = {
-      type: "barcode",
-      id: id,
-      path: `/products/${id}/barcode-thermal?count=${count}`,
-      branch_id: branchId,
-      timestamp: Date.now()
-    };
-
-    if (typeof broadcast === "function") {
-      broadcast("print-job", payload, `branch_${branchId}_printers`);
-      broadcast("print-job", payload, "printers");
-    } else if (io) {
-      io.to(`branch_${branchId}_printers`).emit("print-job", payload);
-      io.to("printers").emit("print-job", payload);
+    const id = Number(req.params.id);
+    const count = Math.max(1, Math.min(200, Math.round(Number(req.body?.count) || 1)));
+    if (!Number.isInteger(id) || id <= 0) {
+      return res.status(400).json({ success: false, error: "رقم الصنف غير صحيح" });
     }
-
-    res.json({ success: true, message: "Barcode print job sent successfully" });
+    const branchId = Number(req.user?.branch_id || 1);
+    const result = await dispatchPrintJobAndWait(req, {
+      type: "barcode",
+      id,
+      printPath: `/products/${id}/barcode-thermal?count=${count}`,
+      branchId,
+    });
+    res.status(result.status).json(result.body);
   } catch (err) {
     console.error("PRINT BARCODE ERROR:", err);
-    res.status(500).json({ error: "فشل إرسال أمر طباعة الباركود" });
+    res.status(500).json({ success: false, error: "فشل إرسال أمر طباعة الباركود" });
   }
 });
 
@@ -18724,6 +18838,17 @@ io.on("connection", (socket) => {
     socket.join(`branch_${bid}_printers`);
     socket.join("printers");
     console.log(`🖨️ Print Service connected (Branch: ${bid}, Socket: ${socket.id})`);
+    socket.on("print-job-ack", (ack) => {
+      if (!ack || !ack.jobId) return;
+      const pending = pendingPrintAcks.get(ack.jobId);
+      if (!pending) return;
+      clearTimeout(pending.timer);
+      pendingPrintAcks.delete(ack.jobId);
+      pending.resolve(ack);
+    });
+    socket.on("disconnect", (reason) => {
+      console.log(`🖨️ Print Service disconnected (Branch: ${bid}, Socket: ${socket.id}, Reason: ${reason})`);
+    });
     return;
   }
 
