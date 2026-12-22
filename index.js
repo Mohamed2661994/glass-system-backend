@@ -10952,13 +10952,35 @@ app.delete("/admin/products/:id", async (req, res) => {
   }
 });
 
+async function getManufacturerPricingRule(manufacturerName) {
+  const name = String(manufacturerName || "").trim();
+  if (!name) return null;
+  try {
+    const res = await pool.query(
+      `SELECT percentage, discount_base FROM manufacturers WHERE name = $1 LIMIT 1`,
+      [name],
+    );
+    if (!res.rows.length) return null;
+    return {
+      percentage: Number(res.rows[0].percentage || 0),
+      discount_base: res.rows[0].discount_base === "sale" ? "sale" : "purchase",
+    };
+  } catch {
+    return null;
+  }
+}
+
 function calculateRecommendedPricingBackend(
   purchasePrice,
   wholesalePackage,
   retailPackage,
   retailPurchasePriceInput,
+  options = {},
 ) {
   const wp = Number(purchasePrice) || 0;
+  const salePrice = Number(options?.wholesalePrice) || 0;
+  const rule = options?.manufacturerRule || null;
+  const useSaleBase = rule?.discount_base === "sale" && salePrice > 0;
 
   let wNum = 0;
   let wholesaleType = "";
@@ -10987,15 +11009,20 @@ function calculateRecommendedPricingBackend(
   let retailPurchasePrice = 0;
   let hasValidWholesale = false;
 
-  if (wp > 0 && wNum > 0 && rNum > 0) {
-    let wPieces = wNum;
-    if (wholesaleType === "دستة") wPieces = wNum * 12;
-
-    const rPieces = rNum;
-    const totalRetailPackages = wPieces / rPieces;
+  if ((useSaleBase || wp > 0) && wNum > 0 && rNum > 0) {
+    let totalRetailPackages = 0;
+    if (wholesaleType === "طقم") {
+      totalRetailPackages = wNum;
+    } else if (wholesaleType === "دستة") {
+      totalRetailPackages = (wNum * 12) / rNum;
+    } else {
+      totalRetailPackages = wNum / rNum;
+    }
 
     if (totalRetailPackages > 0) {
-      const baseCost = wp + 5;
+      const baseCost = useSaleBase
+        ? salePrice - (salePrice * Number(rule?.percentage || 0)) / 100
+        : wp + 5;
       const retailPurchasePriceRaw = baseCost / totalRetailPackages;
       retailPurchasePrice = parseFloat(retailPurchasePriceRaw.toFixed(2));
       hasValidWholesale = true;
@@ -11061,11 +11088,13 @@ app.post("/admin/products", async (req, res) => {
 
     // اعتماد الأسعار المقترحة كـ default تلقائياً إذا كانت 0 أو فارغة عند توفر بيانات الجملة
     if (finalRetailPrice <= 0 || finalRetailPurchasePrice <= 0) {
+      const manufacturerRule = await getManufacturerPricingRule(manufacturer);
       const rec = calculateRecommendedPricingBackend(
         purchase_price,
         wholesalePackageNormalized,
         retailPackageNormalized,
         finalRetailPurchasePrice,
+        { wholesalePrice: wholesale_price, manufacturerRule },
       );
       if (rec) {
         if (finalRetailPurchasePrice <= 0 && rec.retailPurchasePrice) {
@@ -11193,11 +11222,13 @@ app.put("/admin/products/:id", async (req, res) => {
 
     // اعتماد الأسعار المقترحة كـ default تلقائياً إذا كانت 0 أو فارغة عند توفر بيانات الجملة
     if (finalRetailPrice <= 0 || finalRetailPurchasePrice <= 0) {
+      const manufacturerRule = await getManufacturerPricingRule(manufacturer);
       const rec = calculateRecommendedPricingBackend(
         purchase_price,
         wholesalePackageNormalized,
         retailPackageNormalized,
         finalRetailPurchasePrice,
+        { wholesalePrice: wholesale_price, manufacturerRule },
       );
       if (rec) {
         if (finalRetailPurchasePrice <= 0 && rec.retailPurchasePrice) {
@@ -11833,7 +11864,7 @@ app.post("/admin/products/:id/variants", async (req, res) => {
 
     // لو القطاعي فاضي أو 0 → ياخد من المقترح أولاً ثم من الصنف الأساسي
     const parentProduct = await pool.query(
-      `SELECT purchase_price, retail_package, retail_price, retail_purchase_price, discount_amount FROM products WHERE id = $1`,
+      `SELECT manufacturer, wholesale_price, purchase_price, retail_package, retail_price, retail_purchase_price, discount_amount FROM products WHERE id = $1`,
       [id],
     );
     const parent = parentProduct.rows[0] || {};
@@ -11847,11 +11878,13 @@ app.post("/admin/products/:id/variants", async (req, res) => {
     let finalDiscountAmount = Number(discount_amount) || 0;
 
     if (finalRetailPrice <= 0 || finalRetailPurchasePrice <= 0) {
+      const manufacturerRule = await getManufacturerPricingRule(parent.manufacturer);
       const rec = calculateRecommendedPricingBackend(
         purchase_price || parent.purchase_price,
         wholesale_package,
         finalRetailPackage,
         finalRetailPurchasePrice,
+        { wholesalePrice: wholesale_price || parent.wholesale_price, manufacturerRule },
       );
       if (rec) {
         if (finalRetailPurchasePrice <= 0 && rec.retailPurchasePrice) {
@@ -11939,7 +11972,7 @@ app.put("/admin/products/variants/:variantId", async (req, res) => {
 
     // لو القطاعي فاضي أو 0 → ياخد من المقترح أولاً ثم من الصنف الأساسي
     const variantRow = await pool.query(
-      `SELECT pv.product_id, p.purchase_price, p.retail_package, p.retail_price, p.retail_purchase_price, p.discount_amount
+      `SELECT pv.product_id, p.manufacturer, p.wholesale_price, p.purchase_price, p.retail_package, p.retail_price, p.retail_purchase_price, p.discount_amount
        FROM product_variants pv
        JOIN products p ON p.id = pv.product_id
        WHERE pv.id = $1`,
@@ -11956,11 +11989,13 @@ app.put("/admin/products/variants/:variantId", async (req, res) => {
     let finalDiscountAmount = Number(discount_amount) || 0;
 
     if (finalRetailPrice <= 0 || finalRetailPurchasePrice <= 0) {
+      const manufacturerRule = await getManufacturerPricingRule(parent.manufacturer);
       const rec = calculateRecommendedPricingBackend(
         purchase_price || parent.purchase_price,
         wholesale_package,
         finalRetailPackage,
         finalRetailPurchasePrice,
+        { wholesalePrice: wholesale_price || parent.wholesale_price, manufacturerRule },
       );
       if (rec) {
         if (finalRetailPurchasePrice <= 0 && rec.retailPurchasePrice) {
