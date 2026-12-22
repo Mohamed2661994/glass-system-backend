@@ -382,6 +382,7 @@ function fetchHaMirrorTelemetry() {
               activeWriter: parsed.activeWriter || null,
               activeWriterRole: parsed.activeWriterRole || null,
               standbyNode: parsed.standbyNode || null,
+              lastBackup: parsed.lastBackup || null,
               inSync: Boolean(parsed.inSync),
               s1Online: Boolean(parsed.s1Online),
               s2Online: Boolean(parsed.s2Online),
@@ -499,8 +500,8 @@ app.get("/health", async (req, res) => {
     dbStats.status = "error";
   }
 
-  // Real server backup snapshot
-  const realBackup = lastBackup || {
+  // Real server backup snapshot (prefer fresh hourly Contabo/GDrive backup from HA Watchdog!)
+  const realBackup = haTelemetry?.lastBackup || lastBackup || {
     file: "glass_system_backup_sync2_2026-10-05.sql",
     time: "2026-10-05T11:46:34.848Z",
     sizeMB: 22.0,
