@@ -312,14 +312,26 @@ async function getLatestDriveBackupInfo(force = false) {
     if (!client) return cachedDriveBackup;
     const { drive, folderId } = client;
 
-    const list = await drive.files.list({
-      q: `'${folderId}' in parents and trashed = false and name contains 'glass_system'`,
+    // 1. Prefer latest hourly Contabo backup (`hoglass-system_*.sql.gz` inside Contabo_Backups subfolders)
+    let list = await drive.files.list({
+      q: `trashed = false and name contains 'hoglass-system' and name contains '.sql'`,
       orderBy: "createdTime desc",
       pageSize: 10,
       fields: "files(id, name, size, createdTime, modifiedTime)",
     });
 
-    const files = list.data.files || [];
+    let files = list.data.files || [];
+    // 2. Fallback to legacy flat folder lookup (`glass_system_*.sql`)
+    if (files.length === 0) {
+      list = await drive.files.list({
+        q: `'${folderId}' in parents and trashed = false and name contains 'glass_system'`,
+        orderBy: "createdTime desc",
+        pageSize: 10,
+        fields: "files(id, name, size, createdTime, modifiedTime)",
+      });
+      files = list.data.files || [];
+    }
+
     if (files.length > 0) {
       const top = files[0];
       const sizeBytes = parseInt(top.size || "0", 10);
@@ -367,6 +379,9 @@ function fetchHaMirrorTelemetry() {
             const parsed = JSON.parse(body);
             cachedMirrorTelemetry = {
               mode: parsed.mode || null,
+              activeWriter: parsed.activeWriter || null,
+              activeWriterRole: parsed.activeWriterRole || null,
+              standbyNode: parsed.standbyNode || null,
               inSync: Boolean(parsed.inSync),
               s1Online: Boolean(parsed.s1Online),
               s2Online: Boolean(parsed.s2Online),
@@ -448,11 +463,18 @@ app.get("/health", async (req, res) => {
       if (parsedUrl.port) primaryPort = parsedUrl.port;
     } catch {}
   }
+  const isUsingGateway = String(primaryPort) === "6432";
   const realHostDisplay = `${primaryHost}:${primaryPort}`;
-  const isServer1 =
-    primaryHost.includes("100.91.137.34") ||
-    primaryHost.includes("192.168.1.99") ||
-    primaryHost === "100.91.137.34";
+
+  const haTelemetry = await fetchHaMirrorTelemetry();
+
+  // Determine true active writer from HA Watchdog telemetry (never mislabel PgBouncer :6432 gateway as Server 2!)
+  const writerStr = String(haTelemetry?.activeWriter || "");
+  const isServer1 = writerStr
+    ? writerStr.includes("Server 1")
+    : haTelemetry?.mode
+      ? haTelemetry.mode === "S1_PRIMARY_NORMAL"
+      : primaryHost.includes("100.91.137.34") || primaryHost.includes("192.168.1.99");
   const activeHostLabel = isServer1 ? "Server 1" : "Server 2";
 
   // Real live database metrics
@@ -485,23 +507,33 @@ app.get("/health", async (req, res) => {
     source: "server_storage"
   };
 
-  const haTelemetry = await fetchHaMirrorTelemetry();
-
   res.json({
     status: "ok",
     systemVersion: SYSTEM_VERSION,
     version: SYSTEM_VERSION,
     activeDb: dbState.activeDb || "primary",
     activeServer: {
-      name: "Data Studio Dedicated Server",
+      name: isUsingGateway
+        ? "Data Studio Unified Gateway (:6432)"
+        : "Data Studio Dedicated Server",
       host: activeHostLabel,
       ip: primaryHost,
       port: primaryPort,
-      realHost: realHostDisplay,
-      networkType: isServer1 ? "Tailscale Private VPN" : "Cloud Dedicated",
-      role: isServer1 ? "الأساسي (Master)" : "الاحتياطي المباشر (Replica / Standby)",
+      realHost: isUsingGateway
+        ? `Unified Gateway (:6432) → ${activeHostLabel}`
+        : realHostDisplay,
+      networkType: isUsingGateway
+        ? "Tailscale Private VPN (PgBouncer :6432)"
+        : isServer1
+          ? "Tailscale Private VPN"
+          : "Cloud Dedicated",
+      role: isServer1
+        ? "الأساسي (Master)"
+        : "الاحتياطي النشط (Promoted Standby)",
       status: "online",
-      isDataStudio: true
+      isDataStudio: true,
+      gateway: isUsingGateway ? realHostDisplay : null,
+      activeWriter: haTelemetry?.activeWriter || `${activeHostLabel}`,
     },
     standbyServer: null,
     dbStats,
