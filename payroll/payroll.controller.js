@@ -20,7 +20,7 @@ async function ensureEmployeeStopColumns() {
  * Generate a consistent permission number matching cash_out standards
  */
 function generatePermissionNumber(dateStr) {
-  const datePart = (dateStr || new Date().toISOString().slice(0, 10))
+  const datePart = (dateStr || getCairoTodayStr())
     .replace(/-/g, "")
     .slice(2);
   const randomPart = Math.floor(1000 + Math.random() * 9000);
@@ -345,7 +345,7 @@ async function createAdvance(req, res) {
     const safeBranchId = Number(branch_id);
     const safeEmpId = Number(employee_id);
     const safeAmount = Number(amount);
-    const safeDate = advance_date || new Date().toISOString().slice(0, 10);
+    const safeDate = toDateOnlyStr(advance_date) || getCairoTodayStr();
     const user = req.user || {};
 
     await client.query("BEGIN");
@@ -568,7 +568,7 @@ async function createAdjustment(req, res) {
     const safeBranchId = Number(branch_id || req.user?.branch_id || 1);
     const empId = Number(employee_id);
     const numAmount = Number(amount);
-    const safeDate = adjustment_date ? String(adjustment_date).slice(0, 10) : new Date().toISOString().slice(0, 10);
+    const safeDate = toDateOnlyStr(adjustment_date) || getCairoTodayStr();
     const cleanReason = reason ? String(reason).trim() : null;
 
     if (!empId || isNaN(numAmount) || numAmount <= 0) {
@@ -726,6 +726,161 @@ function getCairoNow() {
 }
 
 /**
+ * Returns today's date string (YYYY-MM-DD) in Africa/Cairo timezone.
+ */
+function getCairoTodayStr() {
+  const cairoNow = getCairoNow();
+  const year = cairoNow.getFullYear();
+  const month = String(cairoNow.getMonth() + 1).padStart(2, "0");
+  const day = String(cairoNow.getDate()).padStart(2, "0");
+  return `${year}-${month}-${day}`;
+}
+
+/**
+ * Safely converts a PostgreSQL DATE string or Date object into 'YYYY-MM-DD'
+ * using Africa/Cairo timezone if a Date instance is encountered.
+ */
+function toDateOnlyStr(val) {
+  if (!val) return null;
+  if (typeof val === "string") {
+    const m = val.match(/^(\d{4}-\d{2}-\d{2})/);
+    if (m) return m[1];
+  }
+  if (val instanceof Date && !isNaN(val.getTime())) {
+    return val.toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
+  }
+  const s = String(val).slice(0, 10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null;
+}
+
+function addCalendarDays(dateStr, deltaDays) {
+  const dt = new Date(`${dateStr}T12:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() + deltaDays);
+  return dt.toISOString().slice(0, 10);
+}
+
+function getCalendarDayOfWeek(dateStr) {
+  return new Date(`${dateStr}T12:00:00Z`).getUTCDay();
+}
+
+function parseNonNegativeMoney(val, fallback = 0) {
+  if (val === undefined || val === null || val === "") return fallback;
+  const n = Number(val);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.round(n * 100) / 100;
+}
+
+function makeHttpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+/**
+ * Authoritative shared calculator for unclosed prior cycles and prior advances.
+ * Prevents inventing phantom unclosed cycles when the gap between lastPaidEnd
+ * (or hireDate) and periodStart is shorter than a full cycle.
+ */
+function computePriorCycleBalance({
+  salaryType,
+  baseSalary,
+  periodStart,
+  periodEnd,
+  lastPaidEnd,
+  hireDate,
+  pendingAdvances,
+}) {
+  const safeBase = Number(baseSalary || 0);
+  const cleanStart = toDateOnlyStr(periodStart);
+  const cleanEnd = toDateOnlyStr(periodEnd);
+  const allAdvances = Array.isArray(pendingAdvances) ? pendingAdvances : [];
+
+  const advancesBeforeStart = [];
+  const advancesInCurrent = [];
+  for (const adv of allAdvances) {
+    const advDateStr = toDateOnlyStr(adv.advance_date);
+    if (advDateStr && cleanStart && advDateStr < cleanStart) {
+      advancesBeforeStart.push(adv);
+    } else {
+      advancesInCurrent.push(adv);
+    }
+  }
+
+  let unclosedCyclesCount = 0;
+  const cleanLastPaidEnd = toDateOnlyStr(lastPaidEnd);
+  const cleanHireDate = toDateOnlyStr(hireDate);
+  const anchorDate = cleanLastPaidEnd || cleanHireDate;
+
+  if (advancesBeforeStart.length > 0 && anchorDate && cleanStart && anchorDate < cleanStart) {
+    const startMs = new Date(`${cleanStart}T12:00:00Z`).getTime();
+    const endMs = new Date(`${anchorDate}T12:00:00Z`).getTime();
+    const diffDays = Math.max(0, Math.round((startMs - endMs) / (1000 * 60 * 60 * 24)));
+
+    if (salaryType === "weekly" || salaryType === "daily") {
+      unclosedCyclesCount = Math.floor(diffDays / 7);
+    } else if (salaryType === "monthly") {
+      // Handle 28/29-day February cleanly while keeping consecutive month gaps (1..5 days) at 0
+      unclosedCyclesCount = diffDays < 27 ? 0 : Math.floor((diffDays + 3) / 30);
+    } else {
+      unclosedCyclesCount = Math.floor(diffDays / 7);
+    }
+  }
+
+  // If no full prior cycle was left unclosed, ALL advances dated before periodStart
+  // (e.g. taken right after Thursday's payout or on Friday) belong to the CURRENT cycle.
+  if (unclosedCyclesCount <= 0) {
+    return {
+      unclosedCyclesCount: 0,
+      priorEarnedSalary: 0,
+      priorAdvances: [],
+      currentAdvances: allAdvances,
+      totalPriorAdvances: 0,
+      priorExcessAdvances: 0,
+      priorUnpaidDues: 0,
+      unclosedStart: cleanStart,
+      unclosedEnd: cleanEnd,
+    };
+  }
+
+  const priorEarnedSalary = Math.round(unclosedCyclesCount * safeBase * 100) / 100;
+  const totalPriorAdvances = Math.round(
+    advancesBeforeStart.reduce((s, a) => s + Number(a.amount || 0), 0) * 100,
+  ) / 100;
+
+  let priorExcessAdvances = 0;
+  let priorUnpaidDues = 0;
+  if (totalPriorAdvances > priorEarnedSalary) {
+    priorExcessAdvances = Math.round((totalPriorAdvances - priorEarnedSalary) * 100) / 100;
+  } else {
+    priorUnpaidDues = Math.round((priorEarnedSalary - totalPriorAdvances) * 100) / 100;
+  }
+
+  let unclosedStart = cleanLastPaidEnd ? addCalendarDays(anchorDate, 1) : anchorDate;
+  if (getCalendarDayOfWeek(unclosedStart) === 5) {
+    unclosedStart = addCalendarDays(unclosedStart, 1);
+  }
+  let unclosedEnd = addCalendarDays(cleanStart, -1);
+  if (getCalendarDayOfWeek(unclosedEnd) === 5) {
+    unclosedEnd = addCalendarDays(unclosedEnd, -1);
+  }
+  if (unclosedEnd < unclosedStart) {
+    unclosedEnd = unclosedStart;
+  }
+
+  return {
+    unclosedCyclesCount,
+    priorEarnedSalary,
+    priorAdvances: advancesBeforeStart,
+    currentAdvances: advancesInCurrent,
+    totalPriorAdvances,
+    priorExcessAdvances,
+    priorUnpaidDues,
+    unclosedStart,
+    unclosedEnd,
+  };
+}
+
+/**
  * Checks if current date in Cairo allows paying the current cycle salary.
  * - Weekly: Unlocked on Thursday (day === 4) OR retroactive (todayStr > periodEnd).
  * - Monthly: Unlocked on the last day of the month OR retroactive (todayStr > periodEnd).
@@ -788,8 +943,8 @@ async function getPayrollSheet(req, res) {
   try {
     const branchId = Number(req.query.branch_id) || 1;
     const rawCycle = String(req.query.cycle_type || "all").toLowerCase();
-    const periodStart = req.query.period_start || new Date().toISOString().slice(0, 10);
-    const periodEnd = req.query.period_end || new Date().toISOString().slice(0, 10);
+    const periodStart = toDateOnlyStr(req.query.period_start) || getCairoTodayStr();
+    const periodEnd = toDateOnlyStr(req.query.period_end) || getCairoTodayStr();
 
     let cycleClause = "";
     const params = [branchId];
@@ -805,7 +960,7 @@ async function getPayrollSheet(req, res) {
     // 1. Fetch active employees of this branch (sorted: weekly -> daily -> monthly)
     const empRes = await pool.query(
       `
-      SELECT id, name, phone, job_title, salary_type, base_salary, status
+      SELECT id, name, phone, job_title, salary_type, base_salary, hire_date, status
       FROM payroll_employees
       WHERE branch_id = $1 AND status = 'active' ${cycleClause}
       ORDER BY 
@@ -981,9 +1136,7 @@ async function getPayrollSheet(req, res) {
     const lastPaidEndByEmp = {};
     for (const r of latestPaidRes.rows) {
       if (r.last_period_end) {
-        lastPaidEndByEmp[r.employee_id] = r.last_period_end instanceof Date
-          ? r.last_period_end.toISOString().slice(0, 10)
-          : String(r.last_period_end).slice(0, 10);
+        lastPaidEndByEmp[r.employee_id] = toDateOnlyStr(r.last_period_end);
       }
     }
 
@@ -1027,54 +1180,30 @@ async function getPayrollSheet(req, res) {
       const bonusAmount = isPaid ? Number(paidRecord.bonus_amount || 0) : sumBonus;
       const deductionsAmount = isPaid ? Number(paidRecord.deductions_amount || 0) : sumDeductions;
 
-      // Separate prior advances (before periodStart) vs current period advances (within period window)
-      const priorAdvances = [];
-      const currentAdvances = [];
-      for (const adv of empAdvances) {
-        const advDateStr = adv.advance_date instanceof Date
-          ? adv.advance_date.toISOString().slice(0, 10)
-          : String(adv.advance_date || "").slice(0, 10);
-        if (advDateStr < periodStart) {
-          priorAdvances.push(adv);
-        } else {
-          currentAdvances.push(adv);
-        }
-      }
-
-      // Calculate unclosed prior cycles between lastPaidPeriodEnd and periodStart
-      let priorExcessAdvances = 0;
-      let priorUnpaidDues = 0;
-
-      if (!isPaid && priorAdvances.length > 0) {
-        const lastPaidEnd = lastPaidEndByEmp[emp.id] || (
-          emp.hire_date
-            ? (emp.hire_date instanceof Date ? emp.hire_date.toISOString().slice(0, 10) : String(emp.hire_date).slice(0, 10))
-            : null
-        );
-
-        let unclosedCyclesCount = 1;
-        if (lastPaidEnd) {
-          const startMs = new Date(periodStart + "T12:00:00").getTime();
-          const endMs = new Date(lastPaidEnd + "T12:00:00").getTime();
-          const diffDays = Math.max(0, Math.round((startMs - endMs) / (1000 * 60 * 60 * 24)));
-          if (emp.salary_type === "weekly" || emp.salary_type === "daily") {
-            unclosedCyclesCount = Math.max(1, Math.floor(diffDays / 7));
-          } else if (emp.salary_type === "monthly") {
-            unclosedCyclesCount = Math.max(1, Math.floor(diffDays / 30));
+      // Use shared authoritative calculator for prior unclosed cycles & advances
+      const priorCalc = isPaid
+        ? {
+            unclosedCyclesCount: 0,
+            priorEarnedSalary: 0,
+            priorAdvances: [],
+            currentAdvances: empAdvances,
+            totalPriorAdvances: 0,
+            priorExcessAdvances: 0,
+            priorUnpaidDues: 0,
           }
-        }
+        : computePriorCycleBalance({
+            salaryType: emp.salary_type,
+            baseSalary,
+            periodStart,
+            periodEnd,
+            lastPaidEnd: lastPaidEndByEmp[emp.id] || null,
+            hireDate: emp.hire_date || null,
+            pendingAdvances: empAdvances,
+          });
 
-        const priorEarnedSalary = unclosedCyclesCount * baseSalary;
-        const totalPriorAdvances = priorAdvances.reduce((s, a) => s + Number(a.amount || 0), 0);
-
-        if (totalPriorAdvances > priorEarnedSalary) {
-          priorExcessAdvances = Math.round((totalPriorAdvances - priorEarnedSalary) * 100) / 100;
-        } else {
-          // Exactly as user requested: if covered by prior unclosed work, carried forward advance is 0!
-          priorExcessAdvances = 0;
-          priorUnpaidDues = Math.round((priorEarnedSalary - totalPriorAdvances) * 100) / 100;
-        }
-      }
+      const priorExcessAdvances = priorCalc.priorExcessAdvances;
+      const priorUnpaidDues = priorCalc.priorUnpaidDues;
+      const currentAdvances = priorCalc.currentAdvances;
 
       const currentAdvancesTotal = currentAdvances.reduce((sum, a) => sum + Number(a.amount || 0), 0);
       const effectivePendingAdvances = isPaid
@@ -1196,13 +1325,20 @@ async function confirmPayrollPayout(req, res) {
     }
 
     const safeBranchId = Number(branch_id);
-    const safeStart = period_start || new Date().toISOString().slice(0, 10);
-    const safeEnd = period_end || new Date().toISOString().slice(0, 10);
+    if (!Number.isInteger(safeBranchId) || safeBranchId <= 0) {
+      return res.status(400).json({ error: "معرّف الفرع غير صالح" });
+    }
+    const safeStart = toDateOnlyStr(period_start) || getCairoTodayStr();
+    const safeEnd = toDateOnlyStr(period_end) || getCairoTodayStr();
+    if (safeStart > safeEnd) {
+      return res.status(400).json({ error: "تاريخ بداية الفترة يجب أن يكون قبل أو مساوياً لتاريخ النهاية" });
+    }
+    const ALLOWED_SCOPES = new Set(["full", "arrears_only", "current_only", "carry_forward"]);
     const user = req.user || {};
     const paidByName = user.full_name || user.username || "الإدارة";
 
     // Actual cash transaction date: defaults to Cairo today (YYYY-MM-DD) so it reflects immediately in today's daily cash
-    const cairoToday = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
+    const cairoToday = getCairoTodayStr();
     const payoutDate = req.body.payout_date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.payout_date)
       ? req.body.payout_date
       : cairoToday;
@@ -1214,10 +1350,74 @@ async function confirmPayrollPayout(req, res) {
 
     for (const item of items) {
       const empId = Number(item.employee_id);
-      const empScope = item.payout_scope || payout_scope || "full";
-      const itemCycle = item.cycle_type || item.salary_type || cycle_type;
+      if (!Number.isInteger(empId) || empId <= 0) {
+        throw makeHttpError(400, "معرّف العامل غير صالح.");
+      }
+      const empScope = String(item.payout_scope || payout_scope || "full");
+      if (!ALLOWED_SCOPES.has(empScope)) {
+        throw makeHttpError(400, `نطاق الصرف غير صالح: ${empScope}`);
+      }
 
-      // -------------------------------------------------------------
+      // Lock employee row inside transaction to prevent double-payout race conditions and enforce branch ownership
+      const empLockRes = await client.query(
+        `
+        SELECT id, name, job_title, salary_type, base_salary, hire_date, status, branch_id
+        FROM payroll_employees
+        WHERE id = $1 AND branch_id = $2
+        FOR UPDATE
+        `,
+        [empId, safeBranchId],
+      );
+      if (empLockRes.rows.length === 0) {
+        throw makeHttpError(404, `العامل [${empId}] غير موجود في هذا الفرع.`);
+      }
+      const empInfo = empLockRes.rows[0];
+      if (empInfo.status !== "active") {
+        throw makeHttpError(
+          400,
+          `العامل [${empInfo.name}] موقوف / تم تصفية حسابه ولا يمكن احتساب أو صرف راتبه.`,
+        );
+      }
+
+      const itemCycle = empInfo.salary_type || item.cycle_type || cycle_type;
+      const empBaseSalary = Number(empInfo.base_salary || 0);
+
+      // Fetch authoritative latest paid period_end and pending advances for this employee
+      const [latestPaidRes, allPendingAdvRes] = await Promise.all([
+        client.query(
+          `
+          SELECT MAX(period_end) as last_period_end
+          FROM payroll_records
+          WHERE branch_id = $1 AND employee_id = $2 AND payment_status = 'paid' AND cycle_type != 'arrears'
+          `,
+          [safeBranchId, empId],
+        ),
+        client.query(
+          `
+          SELECT id, amount, advance_date
+          FROM payroll_advances
+          WHERE branch_id = $1 AND employee_id = $2 AND status = 'pending' AND advance_date <= $3
+          ORDER BY advance_date ASC, id ASC
+          `,
+          [safeBranchId, empId, safeEnd],
+        ),
+      ]);
+
+      const lastPaidEnd = latestPaidRes.rows[0]?.last_period_end
+        ? toDateOnlyStr(latestPaidRes.rows[0].last_period_end)
+        : null;
+      const dbPendingAdvances = allPendingAdvRes.rows;
+
+      const priorCalc = computePriorCycleBalance({
+        salaryType: empInfo.salary_type,
+        baseSalary: empBaseSalary,
+        periodStart: safeStart,
+        periodEnd: safeEnd,
+        lastPaidEnd,
+        hireDate: empInfo.hire_date || null,
+        pendingAdvances: dbPendingAdvances,
+      });
+
       // -------------------------------------------------------------
       // CASE 1: ARREARS ONLY (صرف المستحقات والمتأخرات السابقة فقط)
       // متاح في أي يوم من أيام الأسبوع أو الشهر!
@@ -1234,73 +1434,15 @@ async function confirmPayrollPayout(req, res) {
         );
         const retainedAmount = arrearsRes.rows.reduce((s, r) => s + Number(r.amount || 0), 0);
 
-        // Also check if employee has unclosed prior cycles with prior advances (priorUnpaidDues)
-        const priorAdvRes = await client.query(
-          `
-          SELECT id, amount, advance_date
-          FROM payroll_advances
-          WHERE branch_id = $1 AND employee_id = $2 AND status = 'pending' AND advance_date < $3
-          ORDER BY advance_date ASC, id ASC
-          `,
-          [safeBranchId, empId, safeStart],
-        );
-        const priorAdvances = priorAdvRes.rows;
-
-        const empRes = await client.query(
-          `SELECT id, name, job_title, salary_type, base_salary, hire_date FROM payroll_employees WHERE id = $1`,
-          [empId],
-        );
-        const empInfo = empRes.rows[0];
-
-        const latestPaidRes = await client.query(
-          `
-          SELECT MAX(period_end) as last_period_end
-          FROM payroll_records
-          WHERE branch_id = $1 AND employee_id = $2 AND payment_status = 'paid' AND cycle_type != 'arrears'
-          `,
-          [safeBranchId, empId],
-        );
-        const lastPaidEnd = latestPaidRes.rows[0]?.last_period_end ? (
-          latestPaidRes.rows[0].last_period_end instanceof Date
-            ? latestPaidRes.rows[0].last_period_end.toISOString().slice(0, 10)
-            : String(latestPaidRes.rows[0].last_period_end).slice(0, 10)
-        ) : (
-          empInfo?.hire_date ? (
-            empInfo.hire_date instanceof Date
-              ? empInfo.hire_date.toISOString().slice(0, 10)
-              : String(empInfo.hire_date).slice(0, 10)
-          ) : null
-        );
-
-        let priorUnpaidDues = 0;
-        let priorEarnedSalary = 0;
-        let totalPriorAdvances = 0;
-        let unclosedCyclesCount = 1;
-
-        if (priorAdvances.length > 0) {
-          if (lastPaidEnd) {
-            const startMs = new Date(safeStart + "T12:00:00").getTime();
-            const endMs = new Date(lastPaidEnd + "T12:00:00").getTime();
-            const diffDays = Math.max(0, Math.round((startMs - endMs) / (1000 * 60 * 60 * 24)));
-            if (empInfo?.salary_type === "weekly" || empInfo?.salary_type === "daily") {
-              unclosedCyclesCount = Math.max(1, Math.floor(diffDays / 7));
-            } else if (empInfo?.salary_type === "monthly") {
-              unclosedCyclesCount = Math.max(1, Math.floor(diffDays / 30));
-            }
-          }
-
-          const empBaseSalary = Number(empInfo?.base_salary || item.base_amount || 0);
-          priorEarnedSalary = unclosedCyclesCount * empBaseSalary;
-          totalPriorAdvances = priorAdvances.reduce((s, a) => s + Number(a.amount || 0), 0);
-
-          if (totalPriorAdvances <= priorEarnedSalary) {
-            priorUnpaidDues = Math.round((priorEarnedSalary - totalPriorAdvances) * 100) / 100;
-          }
-        }
+        const priorAdvances = priorCalc.priorAdvances;
+        const priorUnpaidDues = priorCalc.priorUnpaidDues;
+        const priorEarnedSalary = priorCalc.priorEarnedSalary;
+        const totalPriorAdvances = priorCalc.totalPriorAdvances;
+        const unclosedCyclesCount = priorCalc.unclosedCyclesCount;
 
         const arrearsAmount = Math.round((retainedAmount + priorUnpaidDues) * 100) / 100;
         if (arrearsAmount <= 0) {
-          throw new Error(`لا توجد مستحقات مرحلة سابقة معلقة للصرف للعامل [${item.name || empInfo?.name || empId}].`);
+          throw makeHttpError(400, `لا توجد مستحقات مرحلة سابقة معلقة للصرف للعامل [${empInfo.name}].`);
         }
 
         const shouldRecordCashOut = item.record_cash_out !== undefined
@@ -1311,7 +1453,7 @@ async function confirmPayrollPayout(req, res) {
         let permissionNumber = null;
         if (shouldRecordCashOut && arrearsAmount > 0) {
           permissionNumber = generatePermissionNumber(payoutDate);
-          const rolePrefix = formatJobTitleWithPrefix(item.job_title || empInfo?.job_title);
+          const rolePrefix = formatJobTitleWithPrefix(empInfo.job_title || item.job_title);
           const cashOutRes = await client.query(
             `
             INSERT INTO cash_out 
@@ -1321,9 +1463,9 @@ async function confirmPayrollPayout(req, res) {
             `,
             [
               safeBranchId,
-              `مستحقات مرحلة: ${item.name || empInfo?.name || "موظف"}`,
+              `مستحقات مرحلة: ${empInfo.name}`,
               arrearsAmount,
-              item.notes || `صرف مستحقات مرحلة سابقة ${rolePrefix}: ${item.name || empInfo?.name || ""} - بقيمة ${arrearsAmount} ج.م`,
+              item.notes || `صرف مستحقات مرحلة سابقة ${rolePrefix}: ${empInfo.name} - بقيمة ${arrearsAmount} ج.م`,
               payoutDate,
               permissionNumber,
             ],
@@ -1338,23 +1480,9 @@ async function confirmPayrollPayout(req, res) {
               ? `صرف مستحقات مرحلة سابقة بقيمة ${arrearsAmount} ج.م`
               : `تسوية مستحقات مرحلة سابقة بقيمة ${arrearsAmount} ج.م (تسوية داخلية دون تسجيل سند باليومية)`);
 
-        let unclosedStartStr = safeStart;
-        let unclosedEndStr = safeEnd;
-        if (lastPaidEnd && priorUnpaidDues > 0) {
-          const lastEndObj = new Date(lastPaidEnd + "T12:00:00");
-          lastEndObj.setDate(lastEndObj.getDate() + 1);
-          if (lastEndObj.getDay() === 5) lastEndObj.setDate(lastEndObj.getDate() + 1);
-          unclosedStartStr = lastEndObj.toISOString().slice(0, 10);
-
-          const curStartObj = new Date(safeStart + "T12:00:00");
-          curStartObj.setDate(curStartObj.getDate() - 1);
-          if (curStartObj.getDay() === 5) curStartObj.setDate(curStartObj.getDate() - 1);
-          unclosedEndStr = curStartObj.toISOString().slice(0, 10);
-        }
-
-        const cycleTypeToUse = priorUnpaidDues > 0 ? (empInfo?.salary_type || itemCycle || "weekly") : "arrears";
-        const recPeriodStart = priorUnpaidDues > 0 ? unclosedStartStr : safeStart;
-        const recPeriodEnd = priorUnpaidDues > 0 ? unclosedEndStr : safeEnd;
+        const cycleTypeToUse = priorUnpaidDues > 0 ? (empInfo.salary_type || "weekly") : "arrears";
+        const recPeriodStart = priorUnpaidDues > 0 ? priorCalc.unclosedStart : safeStart;
+        const recPeriodEnd = priorUnpaidDues > 0 ? priorCalc.unclosedEnd : safeEnd;
 
         // Insert into payroll_records
         const recordRes = await client.query(
@@ -1373,7 +1501,7 @@ async function confirmPayrollPayout(req, res) {
             recPeriodStart,
             recPeriodEnd,
             priorUnpaidDues > 0 ? priorEarnedSalary : 0,
-            priorUnpaidDues > 0 ? (unclosedCyclesCount * 6) : 0,
+            priorUnpaidDues > 0 ? (unclosedCyclesCount * (empInfo.salary_type === "monthly" ? 30 : 6)) : 0,
             priorUnpaidDues > 0 ? totalPriorAdvances : 0,
             arrearsAmount,
             cashOutId,
@@ -1386,29 +1514,29 @@ async function confirmPayrollPayout(req, res) {
         const payrollRecord = recordRes.rows[0];
         createdRecords.push(payrollRecord);
 
-        // Mark the retained_dues as applied
+        // Mark the retained_dues as applied (scoped to employee + branch + pending)
         if (arrearsRes.rows.length > 0) {
           const adjIds = arrearsRes.rows.map((r) => r.id);
           await client.query(
             `
             UPDATE payroll_retained_dues 
             SET status = 'applied', payroll_record_id = $1, updated_at = NOW() 
-            WHERE id = ANY($2) AND branch_id = $3
+            WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
             `,
-            [payrollRecord.id, adjIds, safeBranchId],
+            [payrollRecord.id, adjIds, safeBranchId, empId],
           );
         }
 
-        // Mark prior advances as deducted
+        // Mark prior advances as deducted (scoped to employee + branch + pending)
         if (priorAdvances.length > 0 && priorUnpaidDues > 0) {
           const priorAdvIds = priorAdvances.map((a) => a.id);
           await client.query(
             `
             UPDATE payroll_advances 
             SET status = 'deducted', payroll_record_id = $1 
-            WHERE id = ANY($2) AND branch_id = $3
+            WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
             `,
-            [payrollRecord.id, priorAdvIds, safeBranchId],
+            [payrollRecord.id, priorAdvIds, safeBranchId, empId],
           );
         }
 
@@ -1418,31 +1546,29 @@ async function confirmPayrollPayout(req, res) {
       // -------------------------------------------------------------
       // CASES 2, 3, 4: CURRENT SALARY INVOLVED ('full', 'current_only', 'carry_forward')
       // -------------------------------------------------------------
-      const dayCheck = checkIsPayrollDay(itemCycle, safeEnd);
+      const dayCheck = checkIsPayrollDay(empInfo.salary_type, safeEnd);
 
       // Enforce strict payroll day guard if paying cash for current cycle (Admins can override for early settlement)
       const isAdmin = Number(user.id) === 7 || user.role === "admin";
-      const activeEmpCheck = await client.query(
-        `SELECT id, name, status FROM payroll_employees WHERE id = $1 LIMIT 1`,
-        [empId],
-      );
-      if (activeEmpCheck.rows[0] && activeEmpCheck.rows[0].status !== "active") {
-        throw new Error(
-          `العامل [${activeEmpCheck.rows[0].name}] موقوف / تم تصفية حسابه ولا يمكن احتساب أو صرف راتبه.`,
-        );
-      }
       if (empScope !== "carry_forward" && !dayCheck.isPayrollDay && !isAdmin && !item.admin_override) {
-        throw new Error(
-          `غير مصرح بصرف راتب الفترة الحالية للعامل [${item.name || empId}] قبل موعد الصرف الرسمي (${dayCheck.reason})`
+        throw makeHttpError(
+          403,
+          `غير مصرح بصرف راتب الفترة الحالية للعامل [${empInfo.name}] قبل موعد الصرف الرسمي (${dayCheck.reason})`,
         );
       }
 
-      const baseAmount = Number(item.base_amount || 0);
+      // Base salary and advances are strictly computed from authoritative DB records (never trusted from client)
+      const baseAmount = empBaseSalary;
       const daysWorked = Number(item.days_worked || 0);
-      const overtimeAmount = Number(item.overtime_amount || 0);
-      const bonusAmount = Number(item.bonus_amount || 0);
-      const deductionsAmount = Number(item.deductions_amount || 0);
-      const advancesDeducted = Number(item.advances_deducted || 0);
+      const overtimeAmount = parseNonNegativeMoney(item.overtime_amount, 0);
+      const bonusAmount = parseNonNegativeMoney(item.bonus_amount, 0);
+      const deductionsAmount = parseNonNegativeMoney(item.deductions_amount, 0);
+      if (overtimeAmount === null || bonusAmount === null || deductionsAmount === null) {
+        throw makeHttpError(400, `قيم الإضافي أو المكافآت أو الخصومات غير صالحة للعامل [${empInfo.name}].`);
+      }
+
+      const currentAdvancesTotal = priorCalc.currentAdvances.reduce((s, a) => s + Number(a.amount || 0), 0);
+      const advancesDeducted = Math.round((currentAdvancesTotal + priorCalc.priorExcessAdvances) * 100) / 100;
 
       const grossEarnings = Math.max(
         0,
@@ -1483,19 +1609,19 @@ async function confirmPayrollPayout(req, res) {
         [safeBranchId, empId, safeStart, safeEnd],
       );
       if (dupCheck.rows.length > 0) {
-        throw new Error(`تم اعتماد وصرف راتب العامل [${item.name || empId}] بالفعل عن هذه الفترة.`);
+        throw makeHttpError(409, `تم اعتماد وصرف راتب العامل [${empInfo.name}] بالفعل عن هذه الفترة.`);
       }
 
       // Fetch pending retained_dues if scope is 'full'
       let retainedDuesAmount = 0;
       let retainedDuesAdjIds = [];
       let priorUnpaidDuesAmount = 0;
-      let fullPriorAdvances = [];
-      let fullPriorEarnedSalary = 0;
-      let fullTotalPriorAdvances = 0;
-      let fullUnclosedCyclesCount = 1;
-      let fullUnclosedStart = safeStart;
-      let fullUnclosedEnd = safeEnd;
+      const fullPriorAdvances = priorCalc.priorAdvances;
+      const fullPriorEarnedSalary = priorCalc.priorEarnedSalary;
+      const fullTotalPriorAdvances = priorCalc.totalPriorAdvances;
+      const fullUnclosedCyclesCount = priorCalc.unclosedCyclesCount;
+      const fullUnclosedStart = priorCalc.unclosedStart;
+      const fullUnclosedEnd = priorCalc.unclosedEnd;
 
       if (empScope === "full") {
         const retainedRes = await client.query(
@@ -1508,75 +1634,7 @@ async function confirmPayrollPayout(req, res) {
         );
         retainedDuesAmount = retainedRes.rows.reduce((s, r) => s + Number(r.amount || 0), 0);
         retainedDuesAdjIds = retainedRes.rows.map((r) => r.id);
-
-        // Also check if employee has unclosed prior cycles with prior advances (priorUnpaidDues)
-        const priorAdvRes = await client.query(
-          `
-          SELECT id, amount, advance_date
-          FROM payroll_advances
-          WHERE branch_id = $1 AND employee_id = $2 AND status = 'pending' AND advance_date < $3
-          ORDER BY advance_date ASC, id ASC
-          `,
-          [safeBranchId, empId, safeStart],
-        );
-        fullPriorAdvances = priorAdvRes.rows;
-
-        if (fullPriorAdvances.length > 0) {
-          const empRes = await client.query(
-            `SELECT id, name, salary_type, base_salary, hire_date FROM payroll_employees WHERE id = $1`,
-            [empId],
-          );
-          const empInfo = empRes.rows[0];
-
-          const latestPaidRes = await client.query(
-            `
-            SELECT MAX(period_end) as last_period_end
-            FROM payroll_records
-            WHERE branch_id = $1 AND employee_id = $2 AND payment_status = 'paid' AND cycle_type != 'arrears'
-            `,
-            [safeBranchId, empId],
-          );
-          const lastPaidEnd = latestPaidRes.rows[0]?.last_period_end ? (
-            latestPaidRes.rows[0].last_period_end instanceof Date
-              ? latestPaidRes.rows[0].last_period_end.toISOString().slice(0, 10)
-              : String(latestPaidRes.rows[0].last_period_end).slice(0, 10)
-          ) : (
-            empInfo?.hire_date ? (
-              empInfo.hire_date instanceof Date
-                ? empInfo.hire_date.toISOString().slice(0, 10)
-                : String(empInfo.hire_date).slice(0, 10)
-            ) : null
-          );
-
-          if (lastPaidEnd) {
-            const startMs = new Date(safeStart + "T12:00:00").getTime();
-            const endMs = new Date(lastPaidEnd + "T12:00:00").getTime();
-            const diffDays = Math.max(0, Math.round((startMs - endMs) / (1000 * 60 * 60 * 24)));
-            if (empInfo?.salary_type === "weekly" || empInfo?.salary_type === "daily") {
-              fullUnclosedCyclesCount = Math.max(1, Math.floor(diffDays / 7));
-            } else if (empInfo?.salary_type === "monthly") {
-              fullUnclosedCyclesCount = Math.max(1, Math.floor(diffDays / 30));
-            }
-
-            const lastEndObj = new Date(lastPaidEnd + "T12:00:00");
-            lastEndObj.setDate(lastEndObj.getDate() + 1);
-            if (lastEndObj.getDay() === 5) lastEndObj.setDate(lastEndObj.getDate() + 1);
-            fullUnclosedStart = lastEndObj.toISOString().slice(0, 10);
-
-            const curStartObj = new Date(safeStart + "T12:00:00");
-            curStartObj.setDate(curStartObj.getDate() - 1);
-            if (curStartObj.getDay() === 5) curStartObj.setDate(curStartObj.getDate() - 1);
-            fullUnclosedEnd = curStartObj.toISOString().slice(0, 10);
-          }
-
-          const empBaseSalary = Number(empInfo?.base_salary || item.base_amount || 0);
-          fullPriorEarnedSalary = fullUnclosedCyclesCount * empBaseSalary;
-          fullTotalPriorAdvances = fullPriorAdvances.reduce((s, a) => s + Number(a.amount || 0), 0);
-
-          if (fullTotalPriorAdvances <= fullPriorEarnedSalary) {
-            priorUnpaidDuesAmount = Math.round((fullPriorEarnedSalary - fullTotalPriorAdvances) * 100) / 100;
-          }
-        }
+        priorUnpaidDuesAmount = priorCalc.priorUnpaidDues;
       }
 
       const totalCarriedDues = retainedDuesAmount + priorUnpaidDuesAmount;
@@ -1588,12 +1646,12 @@ async function confirmPayrollPayout(req, res) {
       if (record_cash_out && empScope !== "carry_forward" && totalCashToPay > 0) {
         permissionNumber = generatePermissionNumber(payoutDate);
         const nameTitle = empScope === "full" && totalCarriedDues > 0
-          ? `راتب ومستحقات: ${item.name || "موظف"}`
-          : `راتب: ${item.name || "موظف"}`;
+          ? `راتب ومستحقات: ${empInfo.name}`
+          : `راتب: ${empInfo.name}`;
 
-        const rolePrefix = formatJobTitleWithPrefix(item.job_title || empInfo?.job_title);
+        const rolePrefix = formatJobTitleWithPrefix(empInfo.job_title || item.job_title);
         const notesBreakdown = [
-          `صرف راتب ${itemCycle === "monthly" ? "شهري" : "أسبوعي"} ${rolePrefix}: ${item.name || ""}`,
+          `صرف راتب ${itemCycle === "monthly" ? "شهري" : "أسبوعي"} ${rolePrefix}: ${empInfo.name}`,
           `الفترة من ${safeStart} إلى ${safeEnd}`,
           totalCarriedDues > 0 ? `(شامل ${totalCarriedDues} ج مستحقات مرحلة سابقة)` : null,
           actualDeductedInRecord > 0 ? `(بعد خصم سلف ${actualDeductedInRecord} ج)` : null,
@@ -1637,7 +1695,7 @@ async function confirmPayrollPayout(req, res) {
             fullUnclosedStart,
             fullUnclosedEnd,
             fullPriorEarnedSalary,
-            fullUnclosedCyclesCount * 6,
+            fullUnclosedCyclesCount * (empInfo.salary_type === "monthly" ? 30 : 6),
             fullTotalPriorAdvances,
             priorUnpaidDuesAmount,
             cashOutId,
@@ -1648,12 +1706,16 @@ async function confirmPayrollPayout(req, res) {
         );
         createdRecords.push(priorRecRes.rows[0]);
 
-        // Mark prior advances as deducted
+        // Mark prior advances as deducted (scoped to employee + branch + pending)
         if (fullPriorAdvances.length > 0) {
           const pIds = fullPriorAdvances.map((a) => a.id);
           await client.query(
-            `UPDATE payroll_advances SET status = 'deducted', payroll_record_id = $1 WHERE id = ANY($2) AND branch_id = $3`,
-            [priorRecRes.rows[0].id, pIds, safeBranchId],
+            `
+            UPDATE payroll_advances
+            SET status = 'deducted', payroll_record_id = $1
+            WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
+            `,
+            [priorRecRes.rows[0].id, pIds, safeBranchId, empId],
           );
         }
       }
@@ -1732,25 +1794,20 @@ async function confirmPayrollPayout(req, res) {
         );
       }
 
-      // 3. Mark linked advances as deducted
-      const advanceIds = Array.isArray(item.advance_ids) ? item.advance_ids.map(Number).filter(Boolean) : [];
-      if (advanceIds.length > 0) {
+      // 3. Mark authoritative linked advances as deducted (scoped strictly to employee + branch + pending)
+      const advIdsForCurrentRecord =
+        priorCalc.unclosedCyclesCount > 0 && priorCalc.priorUnpaidDues > 0
+          ? priorCalc.currentAdvances.map((a) => a.id)
+          : dbPendingAdvances.map((a) => a.id);
+
+      if (advIdsForCurrentRecord.length > 0) {
         await client.query(
           `
           UPDATE payroll_advances 
           SET status = 'deducted', payroll_record_id = $1 
-          WHERE id = ANY($2) AND branch_id = $3
+          WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
           `,
-          [payrollRecord.id, advanceIds, safeBranchId],
-        );
-      } else {
-        await client.query(
-          `
-          UPDATE payroll_advances 
-          SET status = 'deducted', payroll_record_id = $1 
-          WHERE employee_id = $2 AND branch_id = $3 AND status = 'pending' AND advance_date <= $4
-          `,
-          [payrollRecord.id, empId, safeBranchId, safeEnd],
+          [payrollRecord.id, advIdsForCurrentRecord, safeBranchId, empId],
         );
       }
 
@@ -1778,16 +1835,16 @@ async function confirmPayrollPayout(req, res) {
         );
       }
 
-      // 4. Mark linked adjustments as applied
+      // 4. Mark linked adjustments as applied (scoped strictly to employee + branch + pending)
       const adjustmentIds = Array.isArray(item.adjustment_ids) ? item.adjustment_ids.map(Number).filter(Boolean) : [];
       if (adjustmentIds.length > 0) {
         await client.query(
           `
           UPDATE payroll_adjustments 
           SET status = 'applied', payroll_record_id = $1, updated_at = NOW() 
-          WHERE id = ANY($2) AND branch_id = $3
+          WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
           `,
-          [payrollRecord.id, adjustmentIds, safeBranchId],
+          [payrollRecord.id, adjustmentIds, safeBranchId, empId],
         );
       } else {
         await client.query(
@@ -1806,9 +1863,9 @@ async function confirmPayrollPayout(req, res) {
           `
           UPDATE payroll_retained_dues 
           SET status = 'applied', payroll_record_id = $1, updated_at = NOW() 
-          WHERE id = ANY($2) AND branch_id = $3
+          WHERE id = ANY($2) AND branch_id = $3 AND employee_id = $4 AND status = 'pending'
           `,
-          [payrollRecord.id, retainedDuesAdjIds, safeBranchId],
+          [payrollRecord.id, retainedDuesAdjIds, safeBranchId, empId],
         );
       }
 
@@ -1847,7 +1904,7 @@ async function confirmPayrollPayout(req, res) {
   } catch (err) {
     await client.query("ROLLBACK");
     console.error("confirmPayrollPayout error:", err);
-    res.status(500).json({ error: "فشل في اعتماد وصرف مسير الرواتب", details: err.message });
+    res.status(err.status || 500).json({ error: err.status ? err.message : "فشل في اعتماد وصرف مسير الرواتب", details: err.message });
   } finally {
     client.release();
   }
@@ -2815,4 +2872,11 @@ module.exports = {
   getEmployeeLedger,
   getMySalaryStatus,
   confirmMySalaryPayout,
+  _internal: {
+    computePriorCycleBalance,
+    toDateOnlyStr,
+    getCairoTodayStr,
+    parseNonNegativeMoney,
+    addCalendarDays,
+  },
 };
