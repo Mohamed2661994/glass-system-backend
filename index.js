@@ -16658,7 +16658,55 @@ app.put("/user/preferences", authMiddleware, async (req, res) => {
   }
 });
 
-/* ─── Atomic Per-User Cash Counter Save & Load (PostgreSQL JSONB Merge) ─── */
+/* ─── Atomic Per-User Cash Counter Save & Load + Daily Drawer Archive ─── */
+let cashCounterSnapshotsReady = false;
+let cashCounterSnapshotsPromise = null;
+
+async function ensureCashCounterSnapshotsSchema() {
+  if (cashCounterSnapshotsReady) return;
+  if (cashCounterSnapshotsPromise) return cashCounterSnapshotsPromise;
+  cashCounterSnapshotsPromise = (async () => {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS cash_counter_snapshots (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        user_name VARCHAR(120),
+        branch_id INTEGER NOT NULL,
+        snapshot_date DATE NOT NULL,
+        tab_id VARCHAR(64),
+        tab_name VARCHAR(60),
+        cash_total NUMERIC(12,2) NOT NULL DEFAULT 0,
+        cheques_total NUMERIC(12,2) NOT NULL DEFAULT 0,
+        drawer_total NUMERIC(12,2) NOT NULL DEFAULT 0,
+        system_cash_in_all NUMERIC(12,2) NOT NULL DEFAULT 0,
+        system_cash_out_all NUMERIC(12,2) NOT NULL DEFAULT 0,
+        system_balance NUMERIC(12,2) NOT NULL DEFAULT 0,
+        today_paid_in NUMERIC(12,2) NOT NULL DEFAULT 0,
+        today_cash_out NUMERIC(12,2) NOT NULL DEFAULT 0,
+        variance NUMERIC(12,2) NOT NULL DEFAULT 0,
+        denominations_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMP DEFAULT NOW()
+      );
+      CREATE INDEX IF NOT EXISTS idx_cash_counter_snap_user_date
+        ON cash_counter_snapshots (user_id, branch_id, snapshot_date DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_cash_counter_snap_branch_date
+        ON cash_counter_snapshots (branch_id, snapshot_date DESC, id DESC);
+    `);
+    cashCounterSnapshotsReady = true;
+    console.log("✅ cash_counter_snapshots table ready");
+  })();
+  try {
+    await cashCounterSnapshotsPromise;
+  } catch (err) {
+    cashCounterSnapshotsPromise = null;
+    throw err;
+  }
+}
+
+ensureCashCounterSnapshotsSchema().catch((e) => {
+  console.error("❌ cash_counter_snapshots init error:", e.message);
+});
+
 app.get("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
   try {
     const { rows } = await pool.query(
@@ -16678,7 +16726,9 @@ app.get("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
 
 app.put("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
   try {
+    await ensureCashCounterSnapshotsSchema();
     const payload = req.body?.cashCounter ?? req.body;
+    const saveSnapshot = req.body?.saveSnapshot !== false;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
       return res.status(400).json({ error: "بيانات عدّ النقدية غير صالحة" });
     }
@@ -16727,15 +16777,121 @@ app.put("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
       [JSON.stringify(sanitized), req.user.id],
     );
 
+    let snapshot = null;
+    if (saveSnapshot && activeTab) {
+      const branchId = Number(req.user.branch_id) === 2 ? 2 : 1;
+      const todayCairo = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
+      const userName = String(req.user.full_name || req.user.name || req.user.username || `مستخدم #${req.user.id}`).slice(0, 120);
+
+      const cashTotal = Math.round(
+        activeTab.denominations.reduce(
+          (sum, d) => sum + Number(d) * Number(activeTab.counts[d] || 0),
+          0,
+        ) * 100,
+      ) / 100;
+      const chequesTotal = Math.round((Number(activeTab.chequesTotal) || 0) * 100) / 100;
+      const drawerTotal = Math.round((cashTotal + chequesTotal) * 100) / 100;
+
+      const balRes = await pool.query(
+        `SELECT
+          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1) AS total_in_all,
+          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1) AS total_out_all,
+          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1 AND transaction_date = $2) AS today_in,
+          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1 AND transaction_date = $2) AS today_out`,
+        [branchId, todayCairo],
+      );
+      const b = balRes.rows[0] || {};
+      const sysInAll = Math.round(Number(b.total_in_all || 0) * 100) / 100;
+      const sysOutAll = Math.round(Number(b.total_out_all || 0) * 100) / 100;
+      const sysBalance = Math.round((sysInAll - sysOutAll) * 100) / 100;
+      const todayIn = Math.round(Number(b.today_in || 0) * 100) / 100;
+      const todayOut = Math.round(Number(b.today_out || 0) * 100) / 100;
+      const variance = Math.round((drawerTotal - sysBalance) * 100) / 100;
+
+      const snapRes = await pool.query(
+        `INSERT INTO cash_counter_snapshots
+          (user_id, user_name, branch_id, snapshot_date, tab_id, tab_name,
+           cash_total, cheques_total, drawer_total,
+           system_cash_in_all, system_cash_out_all, system_balance,
+           today_paid_in, today_cash_out, variance, denominations_json)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16::jsonb)
+         RETURNING *`,
+        [
+          req.user.id,
+          userName,
+          branchId,
+          todayCairo,
+          activeTab.id,
+          activeTab.name,
+          cashTotal,
+          chequesTotal,
+          drawerTotal,
+          sysInAll,
+          sysOutAll,
+          sysBalance,
+          todayIn,
+          todayOut,
+          variance,
+          JSON.stringify({ denominations: activeTab.denominations, counts: activeTab.counts }),
+        ],
+      );
+      snapshot = snapRes.rows[0] || null;
+    }
+
     res.json({
       success: true,
       user_id: req.user.id,
       cashCounter: sanitized,
       updatedAt: savedAt,
+      snapshot,
     });
   } catch (err) {
     console.error("SAVE CASH COUNTER PREF ERROR:", err);
     res.status(500).json({ error: "فشل حفظ عدّ النقدية على السيستم" });
+  }
+});
+
+app.get("/user/preferences/cash-counter/history", authMiddleware, async (req, res) => {
+  try {
+    await ensureCashCounterSnapshotsSchema();
+    const isAdmin = req.user?.role === "admin" || Number(req.user?.id) === 7;
+    const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 40));
+    const userBranchId = Number(req.user?.branch_id) === 2 ? 2 : 1;
+    const requestedBranch = Number(req.query.branch_id);
+    const branchId = isAdmin && (requestedBranch === 1 || requestedBranch === 2) ? requestedBranch : userBranchId;
+    const showAllUsers = isAdmin && String(req.query.scope || "") === "all";
+
+    const query = showAllUsers
+      ? `SELECT * FROM cash_counter_snapshots WHERE branch_id = $1 ORDER BY snapshot_date DESC, id DESC LIMIT $2`
+      : `SELECT * FROM cash_counter_snapshots WHERE user_id = $1 AND branch_id = $2 ORDER BY snapshot_date DESC, id DESC LIMIT $3`;
+    const params = showAllUsers ? [branchId, limit] : [req.user.id, branchId, limit];
+
+    const { rows } = await pool.query(query, params);
+    res.json({ success: true, branch_id: branchId, snapshots: rows });
+  } catch (err) {
+    console.error("GET CASH COUNTER HISTORY ERROR:", err);
+    res.status(500).json({ error: "فشل جلب أرشيف عدّ النقدية" });
+  }
+});
+
+app.delete("/user/preferences/cash-counter/history/:id", authMiddleware, async (req, res) => {
+  try {
+    await ensureCashCounterSnapshotsSchema();
+    const snapId = Number(req.params.id);
+    if (!Number.isInteger(snapId) || snapId <= 0) {
+      return res.status(400).json({ error: "معرّف السجل غير صالح" });
+    }
+    const isAdmin = req.user?.role === "admin" || Number(req.user?.id) === 7;
+    const result = isAdmin
+      ? await pool.query(`DELETE FROM cash_counter_snapshots WHERE id = $1 RETURNING id`, [snapId])
+      : await pool.query(`DELETE FROM cash_counter_snapshots WHERE id = $1 AND user_id = $2 RETURNING id`, [snapId, req.user.id]);
+    if (result.rowCount === 0) {
+      return res.status(404).json({ error: "السجل غير موجود أو غير مصرح بحذفه" });
+    }
+    res.json({ success: true, deleted_id: snapId });
+  } catch (err) {
+    console.error("DELETE CASH COUNTER SNAPSHOT ERROR:", err);
+    res.status(500).json({ error: "فشل حذف السجل" });
   }
 });
 
