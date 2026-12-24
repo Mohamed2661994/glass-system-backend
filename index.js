@@ -16639,14 +16639,103 @@ app.put("/user/preferences", authMiddleware, async (req, res) => {
     if (!prefs || typeof prefs !== "object") {
       return res.status(400).json({ error: "بيانات غير صالحة" });
     }
-    await pool.query("UPDATE users SET preferences = $1 WHERE id = $2", [
-      JSON.stringify(prefs),
-      req.user.id,
-    ]);
+    await pool.query(
+      `UPDATE users
+       SET preferences =
+         CASE
+           WHEN (preferences->'cashCounter'->>'updatedAt') IS NOT NULL
+             AND COALESCE($1::jsonb->'cashCounter'->>'updatedAt', '') < (preferences->'cashCounter'->>'updatedAt')
+           THEN COALESCE(preferences, '{}'::jsonb) || ($1::jsonb - 'cashCounter')
+           ELSE COALESCE(preferences, '{}'::jsonb) || $1::jsonb
+         END
+       WHERE id = $2`,
+      [JSON.stringify(prefs), req.user.id],
+    );
     res.json({ success: true });
   } catch (err) {
     console.error("SAVE PREFERENCES ERROR:", err);
     res.status(500).json({ error: "فشل حفظ التفضيلات" });
+  }
+});
+
+/* ─── Atomic Per-User Cash Counter Save & Load (PostgreSQL JSONB Merge) ─── */
+app.get("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      "SELECT preferences->'cashCounter' AS cash_counter FROM users WHERE id = $1",
+      [req.user.id],
+    );
+    res.json({
+      success: true,
+      user_id: req.user.id,
+      cashCounter: rows[0]?.cash_counter || null,
+    });
+  } catch (err) {
+    console.error("GET CASH COUNTER PREF ERROR:", err);
+    res.status(500).json({ error: "فشل جلب عدّ النقدية المحفوظ" });
+  }
+});
+
+app.put("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
+  try {
+    const payload = req.body?.cashCounter ?? req.body;
+    if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+      return res.status(400).json({ error: "بيانات عدّ النقدية غير صالحة" });
+    }
+    const tabs = Array.isArray(payload.tabs) ? payload.tabs : [];
+    const safeTabs = tabs
+      .filter((t) => t && typeof t === "object")
+      .slice(0, 30)
+      .map((t, idx) => ({
+        id: String(t.id || `tab-${idx + 1}`).slice(0, 64),
+        name: String(t.name || `عد ${idx + 1}`).trim().slice(0, 60) || `عد ${idx + 1}`,
+        color: /^#[0-9a-fA-F]{3,8}$/.test(String(t.color || "")) ? String(t.color) : "#111827",
+        denominations: Array.isArray(t.denominations)
+          ? [...new Set(t.denominations.map(Number).filter((n) => Number.isFinite(n) && n > 0 && n <= 1000000))].sort((a, b) => b - a)
+          : [200, 100, 50, 20, 10, 5, 1],
+        counts:
+          t.counts && typeof t.counts === "object" && !Array.isArray(t.counts)
+            ? Object.fromEntries(
+                Object.entries(t.counts)
+                  .map(([k, v]) => [Number(k), Math.max(0, Math.floor(Number(v) || 0))])
+                  .filter(([k]) => Number.isFinite(k) && k > 0),
+              )
+            : {},
+        chequesTotal: Math.max(0, Math.round((Number(t.chequesTotal) || 0) * 100) / 100),
+      }));
+
+    const activeTabId =
+      payload.activeTabId && safeTabs.some((t) => t.id === String(payload.activeTabId))
+        ? String(payload.activeTabId)
+        : safeTabs[0]?.id || "";
+    const activeTab = safeTabs.find((t) => t.id === activeTabId) || safeTabs[0];
+    const savedAt = new Date().toISOString();
+
+    const sanitized = {
+      denominations: activeTab?.denominations || [200, 100, 50, 20, 10, 5, 1],
+      counts: activeTab?.counts || {},
+      chequesTotal: activeTab?.chequesTotal || 0,
+      tabs: safeTabs,
+      activeTabId,
+      updatedAt: savedAt,
+    };
+
+    await pool.query(
+      `UPDATE users
+       SET preferences = COALESCE(preferences, '{}'::jsonb) || jsonb_build_object('cashCounter', $1::jsonb)
+       WHERE id = $2`,
+      [JSON.stringify(sanitized), req.user.id],
+    );
+
+    res.json({
+      success: true,
+      user_id: req.user.id,
+      cashCounter: sanitized,
+      updatedAt: savedAt,
+    });
+  } catch (err) {
+    console.error("SAVE CASH COUNTER PREF ERROR:", err);
+    res.status(500).json({ error: "فشل حفظ عدّ النقدية على السيستم" });
   }
 });
 
