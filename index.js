@@ -16709,14 +16709,38 @@ ensureCashCounterSnapshotsSchema().catch((e) => {
 
 app.get("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
   try {
-    const { rows } = await pool.query(
-      "SELECT preferences->'cashCounter' AS cash_counter FROM users WHERE id = $1",
-      [req.user.id],
-    );
+    const branchId = Number(req.user.branch_id) === 2 ? 2 : 1;
+    const todayCairo = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
+    const [{ rows }, balRes] = await Promise.all([
+      pool.query(
+        "SELECT preferences->'cashCounter' AS cash_counter FROM users WHERE id = $1",
+        [req.user.id],
+      ),
+      pool.query(
+        `SELECT
+          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1) AS total_in_all,
+          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1) AS total_out_all,
+          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1 AND transaction_date = $2) AS today_in,
+          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1 AND transaction_date = $2) AS today_out`,
+        [branchId, todayCairo],
+      ),
+    ]);
+    const b = balRes.rows[0] || {};
+    const totalIn = Math.round(Number(b.total_in_all || 0) * 100) / 100;
+    const totalOut = Math.round(Number(b.total_out_all || 0) * 100) / 100;
+    const todayIn = Math.round(Number(b.today_in || 0) * 100) / 100;
+    const todayOut = Math.round(Number(b.today_out || 0) * 100) / 100;
     res.json({
       success: true,
       user_id: req.user.id,
       cashCounter: rows[0]?.cash_counter || null,
+      liveSummary: {
+        branch_id: branchId,
+        system_balance: Math.round((totalIn - totalOut) * 100) / 100,
+        today_paid_in: todayIn,
+        today_cash_out: todayOut,
+        today_net: Math.round((todayIn - todayOut) * 100) / 100,
+      },
     });
   } catch (err) {
     console.error("GET CASH COUNTER PREF ERROR:", err);
