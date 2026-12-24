@@ -1789,6 +1789,15 @@ showroomLocationsService.ensureShowroomLocationsSchema(pool).catch((e) => {
   console.error("❌ showroom_locations schema init error:", e.message);
 });
 
+const stockAuditService = require("./stock-audit/stockAudit.service");
+const { createStockAuditRouter } = require("./stock-audit/stockAudit.routes");
+const stockAuditRouter = createStockAuditRouter({ authMiddleware });
+app.use("/api/stock-audit", stockAuditRouter);
+app.use("/stock-audit", stockAuditRouter);
+stockAuditService.ensureStockAuditSchema(pool).catch((e) => {
+  console.error("❌ stock_audit schema init error:", e.message);
+});
+
 if (process.env.GLASS_LOCAL_MIRROR === "1") {
   app.post("/__mirror/invalidate-cache", (_req, res) => {
     try {
