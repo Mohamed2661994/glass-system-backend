@@ -704,15 +704,15 @@ async function applyInvoiceReservationConsumption(
       await client.query(
         `
         UPDATE stock_reservations
-        SET remaining_qty = $1,
-            status = $2,
-            notes = $3,
-            fulfilled_invoice_id = CASE WHEN $2 = 'fulfilled' THEN $4 ELSE fulfilled_invoice_id END,
-            released_by = CASE WHEN $2 = 'fulfilled' THEN COALESCE(released_by, $5) ELSE released_by END,
-            released_by_name = CASE WHEN $2 = 'fulfilled' THEN COALESCE(released_by_name, $6) ELSE released_by_name END,
-            released_at = CASE WHEN $2 = 'fulfilled' THEN NOW() ELSE released_at END,
+        SET remaining_qty = $1::numeric,
+            status = $2::varchar(24),
+            notes = $3::text,
+            fulfilled_invoice_id = CASE WHEN $2::varchar(24) = 'fulfilled' THEN $4::int ELSE fulfilled_invoice_id END,
+            released_by = CASE WHEN $2::varchar(24) = 'fulfilled' THEN COALESCE(released_by, $5::int) ELSE released_by END,
+            released_by_name = CASE WHEN $2::varchar(24) = 'fulfilled' THEN COALESCE(released_by_name, $6::varchar(120)) ELSE released_by_name END,
+            released_at = CASE WHEN $2::varchar(24) = 'fulfilled' THEN NOW() ELSE released_at END,
             updated_at = NOW()
-        WHERE id = $7
+        WHERE id = $7::int
         `,
         [
           isDone ? 0 : nextRem,
