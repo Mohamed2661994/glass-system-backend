@@ -16707,39 +16707,92 @@ ensureCashCounterSnapshotsSchema().catch((e) => {
   console.error("❌ cash_counter_snapshots init error:", e.message);
 });
 
+async function computeLiveCashSummary(branchId, todayCairo) {
+  const safeBranchId = Number(branchId) === 2 ? 2 : 1;
+  // Match /cash/opening-balance identically:
+  // Wholesale (Branch 2) became cumulative starting 2026-12-01; ignore legacy pre-Dec-1 balances.
+  const floorInSql =
+    safeBranchId === 2 ? `AND ci.transaction_date >= '2026-12-01'::date` : "";
+  const floorOutSql =
+    safeBranchId === 2 ? `AND co.transaction_date >= '2026-12-01'::date` : "";
+
+  const balRes = await pool.query(
+    `SELECT
+      COALESCE((
+        SELECT SUM(
+          CASE
+            WHEN ci.source_type = 'invoice' THEN COALESCE(ci.paid_amount, 0)
+            ELSE COALESCE(ci.amount, 0)
+          END
+        )::float
+        FROM cash_in ci
+        WHERE ci.branch_id = $1
+          ${floorInSql}
+          AND (ci.notes IS NULL OR ci.notes NOT LIKE '%{{discount_diff}}%')
+      ), 0) AS total_in_all,
+      COALESCE((
+        SELECT SUM(co.amount)::float
+        FROM cash_out co
+        WHERE co.branch_id = $1
+          ${floorOutSql}
+      ), 0) AS total_out_all,
+      COALESCE((
+        SELECT SUM(
+          CASE
+            WHEN ci.source_type = 'invoice' THEN COALESCE(ci.paid_amount, 0)
+            ELSE COALESCE(ci.amount, 0)
+          END
+        )::float
+        FROM cash_in ci
+        WHERE ci.branch_id = $1
+          AND ci.transaction_date = $2::date
+          AND (ci.notes IS NULL OR ci.notes NOT LIKE '%{{discount_diff}}%')
+      ), 0) AS today_in,
+      COALESCE((
+        SELECT SUM(co.amount)::float
+        FROM cash_out co
+        WHERE co.branch_id = $1
+          AND co.transaction_date = $2::date
+      ), 0) AS today_out`,
+    [safeBranchId, todayCairo],
+  );
+  const b = balRes.rows[0] || {};
+  const totalInAll = Math.round(Number(b.total_in_all || 0) * 100) / 100;
+  const totalOutAll = Math.round(Number(b.total_out_all || 0) * 100) / 100;
+  const todayIn = Math.round(Number(b.today_in || 0) * 100) / 100;
+  const todayOut = Math.round(Number(b.today_out || 0) * 100) / 100;
+  return {
+    branch_id: safeBranchId,
+    total_in_all: totalInAll,
+    total_out_all: totalOutAll,
+    system_balance: Math.round((totalInAll - totalOutAll) * 100) / 100,
+    today_paid_in: todayIn,
+    today_cash_out: todayOut,
+    today_net: Math.round((todayIn - todayOut) * 100) / 100,
+  };
+}
+
 app.get("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
   try {
     const branchId = Number(req.user.branch_id) === 2 ? 2 : 1;
     const todayCairo = new Date().toLocaleDateString("en-CA", { timeZone: "Africa/Cairo" });
-    const [{ rows }, balRes] = await Promise.all([
+    const [{ rows }, summary] = await Promise.all([
       pool.query(
         "SELECT preferences->'cashCounter' AS cash_counter FROM users WHERE id = $1",
         [req.user.id],
       ),
-      pool.query(
-        `SELECT
-          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1) AS total_in_all,
-          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1) AS total_out_all,
-          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1 AND transaction_date = $2) AS today_in,
-          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1 AND transaction_date = $2) AS today_out`,
-        [branchId, todayCairo],
-      ),
+      computeLiveCashSummary(branchId, todayCairo),
     ]);
-    const b = balRes.rows[0] || {};
-    const totalIn = Math.round(Number(b.total_in_all || 0) * 100) / 100;
-    const totalOut = Math.round(Number(b.total_out_all || 0) * 100) / 100;
-    const todayIn = Math.round(Number(b.today_in || 0) * 100) / 100;
-    const todayOut = Math.round(Number(b.today_out || 0) * 100) / 100;
     res.json({
       success: true,
       user_id: req.user.id,
       cashCounter: rows[0]?.cash_counter || null,
       liveSummary: {
-        branch_id: branchId,
-        system_balance: Math.round((totalIn - totalOut) * 100) / 100,
-        today_paid_in: todayIn,
-        today_cash_out: todayOut,
-        today_net: Math.round((todayIn - todayOut) * 100) / 100,
+        branch_id: summary.branch_id,
+        system_balance: summary.system_balance,
+        today_paid_in: summary.today_paid_in,
+        today_cash_out: summary.today_cash_out,
+        today_net: summary.today_net,
       },
     });
   } catch (err) {
@@ -16816,20 +16869,12 @@ app.put("/user/preferences/cash-counter", authMiddleware, async (req, res) => {
       const chequesTotal = Math.round((Number(activeTab.chequesTotal) || 0) * 100) / 100;
       const drawerTotal = Math.round((cashTotal + chequesTotal) * 100) / 100;
 
-      const balRes = await pool.query(
-        `SELECT
-          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1) AS total_in_all,
-          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1) AS total_out_all,
-          (SELECT COALESCE(SUM(paid_amount), 0)::float FROM cash_in WHERE branch_id = $1 AND transaction_date = $2) AS today_in,
-          (SELECT COALESCE(SUM(amount), 0)::float FROM cash_out WHERE branch_id = $1 AND transaction_date = $2) AS today_out`,
-        [branchId, todayCairo],
-      );
-      const b = balRes.rows[0] || {};
-      const sysInAll = Math.round(Number(b.total_in_all || 0) * 100) / 100;
-      const sysOutAll = Math.round(Number(b.total_out_all || 0) * 100) / 100;
-      const sysBalance = Math.round((sysInAll - sysOutAll) * 100) / 100;
-      const todayIn = Math.round(Number(b.today_in || 0) * 100) / 100;
-      const todayOut = Math.round(Number(b.today_out || 0) * 100) / 100;
+      const summary = await computeLiveCashSummary(branchId, todayCairo);
+      const sysInAll = summary.total_in_all;
+      const sysOutAll = summary.total_out_all;
+      const sysBalance = summary.system_balance;
+      const todayIn = summary.today_paid_in;
+      const todayOut = summary.today_cash_out;
       const variance = Math.round((drawerTotal - sysBalance) * 100) / 100;
 
       const snapRes = await pool.query(
