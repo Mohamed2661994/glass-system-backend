@@ -1620,6 +1620,8 @@ async function getDeltaSync(pool, user, query) {
       cashIn,
       cashOut,
       stockMovements,
+      stockTransfers,
+      stockTransferItems,
     ] = await Promise.all([
       pool.query(`SELECT * FROM branches ORDER BY id`),
       pool.query(`SELECT * FROM warehouses ORDER BY id`),
@@ -1642,6 +1644,8 @@ async function getDeltaSync(pool, user, query) {
       pool.query(`SELECT * FROM cash_in WHERE COALESCE(transaction_date, created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY id`),
       pool.query(`SELECT * FROM cash_out WHERE COALESCE(transaction_date, created_at::date) >= CURRENT_DATE - INTERVAL '45 days' ORDER BY id`),
       pool.query(`SELECT * FROM stock_movements WHERE created_at >= NOW() - INTERVAL '45 days' ORDER BY id`),
+      pool.query(`SELECT * FROM stock_transfers WHERE created_at >= NOW() - INTERVAL '45 days' OR id IN (SELECT transfer_id FROM stock_transfer_items WHERE COALESCE(received, false) = false) ORDER BY id`),
+      pool.query(`SELECT * FROM stock_transfer_items WHERE created_at >= NOW() - INTERVAL '45 days' OR COALESCE(received, false) = false ORDER BY id`),
     ]);
 
     Object.assign(data, {
@@ -1664,6 +1668,8 @@ async function getDeltaSync(pool, user, query) {
       cash_in: cashIn.rows,
       cash_out: cashOut.rows,
       stock_movements: stockMovements.rows,
+      stock_transfers: stockTransfers.rows,
+      stock_transfer_items: stockTransferItems.rows,
       deletions: [],
     });
   } else {
@@ -1686,6 +1692,8 @@ async function getDeltaSync(pool, user, query) {
       cashIn,
       cashOut,
       stockMovements,
+      stockTransfers,
+      stockTransferItems,
       deletions,
     ] = await Promise.all([
       pool.query(`SELECT * FROM branches ORDER BY id`),
@@ -1708,10 +1716,12 @@ async function getDeltaSync(pool, user, query) {
       pool.query(`SELECT * FROM cash_in WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM cash_out WHERE updated_at > $1 ORDER BY id`, [since]),
       pool.query(`SELECT * FROM stock_movements WHERE updated_at > $1 ORDER BY id`, [since]),
+      pool.query(`SELECT * FROM stock_transfers WHERE COALESCE(updated_at, created_at) > $1 ORDER BY id`, [since]),
+      pool.query(`SELECT * FROM stock_transfer_items WHERE COALESCE(updated_at, created_at) > $1 ORDER BY id`, [since]),
       pool.query(
         `SELECT table_name, pk_value, deleted_at FROM sync_deletions
          WHERE deleted_at > $1
-           AND table_name IN ('invoices','invoice_items','invoice_extras','cash_in','cash_out','customers','customer_phones','suppliers','supplier_phones','products','product_variants','product_clearance_offers','manufacturers','stock','stock_movements','users')
+           AND table_name IN ('invoices','invoice_items','invoice_extras','cash_in','cash_out','customers','customer_phones','suppliers','supplier_phones','products','product_variants','product_clearance_offers','manufacturers','stock','stock_movements','stock_transfers','stock_transfer_items','users')
          ORDER BY deleted_at ASC`,
         [since],
       ),
@@ -1736,6 +1746,8 @@ async function getDeltaSync(pool, user, query) {
       cash_in: cashIn.rows,
       cash_out: cashOut.rows,
       stock_movements: stockMovements.rows,
+      stock_transfers: stockTransfers.rows,
+      stock_transfer_items: stockTransferItems.rows,
       deletions: deletions.rows,
     });
   }
