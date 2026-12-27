@@ -4662,17 +4662,59 @@ app.put("/customers/:id", async (req, res) => {
 
 // Delete a phone from customer
 app.delete("/customers/:id/phones/:phoneId", async (req, res) => {
+  const customerId = Number(req.params.id);
+  const phoneId = Number(req.params.phoneId);
+  if (!Number.isInteger(customerId) || customerId <= 0 || !Number.isInteger(phoneId) || phoneId <= 0) {
+    return res.status(400).json({ error: "معرف العميل أو الرقم غير صالح" });
+  }
+
+  const client = await pool.connect();
   try {
-    const { id, phoneId } = req.params;
-    await pool.query(
-      `DELETE FROM customer_phones WHERE id = $1 AND customer_id = $2`,
-      [phoneId, id],
+    await client.query("BEGIN");
+    const delRes = await client.query(
+      `DELETE FROM customer_phones WHERE id = $1 AND customer_id = $2 RETURNING phone`,
+      [phoneId, customerId],
     );
+    if (!delRes.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ error: "الرقم غير موجود لهذا العميل" });
+    }
+
+    const deletedPhone = String(delRes.rows[0].phone || "").trim();
+    const remRes = await client.query(
+      `SELECT id, phone FROM customer_phones WHERE customer_id = $1 ORDER BY id ASC`,
+      [customerId],
+    );
+
+    const custRes = await client.query(
+      `SELECT phone FROM customers WHERE id = $1 LIMIT 1`,
+      [customerId],
+    );
+    const currentPrimary = String(custRes.rows[0]?.phone || "").trim();
+    if (
+      currentPrimary &&
+      toEnglishDigits(currentPrimary) === toEnglishDigits(deletedPhone)
+    ) {
+      const nextPrimary = remRes.rows[0]?.phone || null;
+      await client.query(
+        `UPDATE customers SET phone = $1, updated_at = NOW() WHERE id = $2`,
+        [nextPrimary, customerId],
+      );
+    }
+
+    await client.query("COMMIT");
     invalidateCustomerSearchCache();
-    res.json({ success: true });
+    res.json({
+      success: true,
+      deletedPhone,
+      remainingPhones: remRes.rows,
+    });
   } catch (err) {
+    await client.query("ROLLBACK");
     console.error(err);
     res.status(500).json({ error: "Server error" });
+  } finally {
+    client.release();
   }
 });
 
