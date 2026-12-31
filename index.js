@@ -16459,6 +16459,64 @@ app.patch(
   },
 );
 
+// GET unreceived stock transfers currently in-transit from Warehouse (2) -> Showroom (1)
+app.get("/stock/in-transit-to-showroom", authMiddleware, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        sti.id,
+        sti.transfer_id,
+        sti.product_id,
+        sti.from_quantity,
+        sti.to_quantity,
+        st.created_at
+      FROM stock_transfer_items sti
+      JOIN stock_transfers st ON st.id = sti.transfer_id
+      WHERE COALESCE(sti.received, false) = false
+        AND COALESCE(sti.status, 'active') <> 'cancelled'
+        AND COALESCE(st.status, 'active') <> 'cancelled'
+        AND sti.from_warehouse_id = 2
+        AND sti.to_warehouse_id = 1
+      ORDER BY st.created_at DESC, sti.id DESC
+    `);
+
+    const byProduct = {};
+    for (const r of result.rows) {
+      const pid = Number(r.product_id);
+      if (!pid) continue;
+      if (!byProduct[pid]) {
+        byProduct[pid] = {
+          product_id: pid,
+          total_from_qty: 0,
+          total_to_qty: 0,
+          items: [],
+        };
+      }
+      const fromQty = Number(r.from_quantity) || 0;
+      const toQty = Number(r.to_quantity) || 0;
+      byProduct[pid].total_from_qty = Math.round((byProduct[pid].total_from_qty + fromQty) * 100) / 100;
+      byProduct[pid].total_to_qty = Math.round((byProduct[pid].total_to_qty + toQty) * 100) / 100;
+      byProduct[pid].items.push({
+        id: Number(r.id),
+        transfer_id: Number(r.transfer_id),
+        from_quantity: fromQty,
+        to_quantity: toQty,
+        created_at: r.created_at,
+      });
+    }
+
+    res.json({
+      ok: true,
+      total_items: result.rows.length,
+      total_products: Object.keys(byProduct).length,
+      byProduct,
+    });
+  } catch (err) {
+    console.error("IN-TRANSIT TO SHOWROOM ERROR:", err);
+    res.status(500).json({ error: "فشل تحميل التحويلات غير المستلمة" });
+  }
+});
+
 app.get("/system/tables", authMiddleware, async (req, res) => {
   res.json([
     { key: "cash_in", label: "وارد" },
